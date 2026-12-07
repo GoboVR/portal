@@ -1,0 +1,6 @@
+/target
+*.flatpak
+/app/build
+/app/.dart_tool
+.env
+*.key

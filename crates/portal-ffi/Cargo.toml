@@ -1,0 +1,10 @@
+[package]
+name = "portal-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# flutter_rust_bridge glue needs unsafe, so this crate does not inherit unsafe_code = "deny".
+[lints]
