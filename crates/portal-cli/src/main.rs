@@ -3,7 +3,9 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use portal_config::Store;
-use portal_model::{Auth, Host, Protocol, Record, RecordBody, Snippet, SnippetVar};
+use portal_model::{Auth, Host, KnownHost, Protocol, Record, RecordBody, Snippet, SnippetVar};
+
+mod ssh;
 use std::collections::BTreeMap;
 
 #[derive(Parser)]
@@ -21,8 +23,27 @@ enum Cmd {
     /// Manage saved command snippets
     #[command(subcommand, alias = "s")]
     Snippets(SnippetCmd),
+    /// Open an SSH terminal to a saved host (by name or short id)
+    Ssh {
+        host: String,
+        /// Private key file to try first
+        #[arg(short = 'i', long)]
+        identity: Option<std::path::PathBuf>,
+    },
+    /// Manage trusted server keys
+    #[command(subcommand, name = "known-hosts")]
+    KnownHosts(KnownCmd),
     /// Show where Portal keeps its data
     Where,
+}
+
+#[derive(Subcommand)]
+enum KnownCmd {
+    #[command(alias = "ls")]
+    List,
+    /// Forget trusted keys for a host (name/address, optional :port)
+    #[command(alias = "rm")]
+    Remove { host: String },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -58,7 +79,12 @@ enum HostCmd {
         json: bool,
     },
     /// Show one host (by name or short id)
-    Show { host: String },
+    Show {
+        host: String,
+        /// Print the full stored record
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a host (by name or short id)
     #[command(alias = "rm")]
     Remove { host: String },
@@ -104,6 +130,12 @@ fn main() -> Result<()> {
         Cmd::Where => println!("{}", store.root().display()),
         Cmd::Hosts(c) => hosts(&store, c)?,
         Cmd::Snippets(c) => snippets(&store, c)?,
+        Cmd::Ssh { host, identity } => {
+            let code =
+                tokio::runtime::Runtime::new()?.block_on(ssh::run(&store, &host, identity))?;
+            std::process::exit(code);
+        }
+        Cmd::KnownHosts(c) => known_hosts(&store, c)?,
     }
     Ok(())
 }
@@ -122,7 +154,7 @@ fn short(id: &uuid::Uuid) -> String {
 }
 
 /// Find a live record by exact name, full id, or short id (last 8 hex digits). Errors if ambiguous.
-fn find<T: RecordBody>(
+pub(crate) fn find<T: RecordBody>(
     store: &Store,
     query: &str,
     name_of: impl Fn(&T) -> &str,
@@ -150,6 +182,38 @@ fn find<T: RecordBody>(
         [] => bail!("nothing called `{query}`"),
         _ => bail!("`{query}` matches more than one entry; use the id"),
     }
+}
+
+fn known_hosts(store: &Store, cmd: KnownCmd) -> Result<()> {
+    match cmd {
+        KnownCmd::List => {
+            for r in store.list::<KnownHost>()? {
+                let k = r.body.as_ref().expect("live record");
+                println!("{}:{}  {}  {}", k.host, k.port, k.key_type, k.fingerprint);
+            }
+        }
+        KnownCmd::Remove { host } => {
+            let (name, port) = match host.rsplit_once(':') {
+                Some((h, p)) => (h.to_string(), Some(p.parse::<u16>().context("bad port")?)),
+                None => (host.clone(), None),
+            };
+            // Accept a saved host's name as well as an address.
+            let address = find::<Host>(store, &name, |h| &h.name)
+                .ok()
+                .and_then(|r| r.body.map(|h| h.address))
+                .unwrap_or(name);
+            let mut n = 0;
+            for r in store.list::<KnownHost>()? {
+                let k = r.body.as_ref().expect("live record");
+                if k.host.eq_ignore_ascii_case(&address) && port.is_none_or(|p| p == k.port) {
+                    store.delete::<KnownHost>(r.id)?;
+                    n += 1;
+                }
+            }
+            println!("removed {n} key(s) for {address}");
+        }
+    }
+    Ok(())
 }
 
 fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
@@ -225,9 +289,36 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                 );
             }
         }
-        HostCmd::Show { host } => {
+        HostCmd::Show { host, json } => {
             let r = find::<Host>(store, &host, |h| &h.name)?;
-            println!("{}", serde_json::to_string_pretty(&r)?);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+                return Ok(());
+            }
+            let h = r.body.as_ref().expect("live record");
+            let user = h
+                .username
+                .as_deref()
+                .map(|u| format!("{u}@"))
+                .unwrap_or_default();
+            let auth = match &h.auth {
+                Auth::Agent => "agent".to_string(),
+                Auth::Password { secret: None } => "password (asked each time)".to_string(),
+                Auth::Password { secret: Some(_) } => "password (saved)".to_string(),
+                Auth::Key { key } => format!("key {} ({})", key.label, key.fingerprint),
+            };
+            println!("{}  ({})", h.name, short(&r.id));
+            println!(
+                "  {:<9}{} {user}{}:{}",
+                "address", h.protocol, h.address, h.port
+            );
+            println!("  {:<9}{auth}", "auth");
+            if !h.folder.is_empty() {
+                println!("  {:<9}{}", "folder", h.folder);
+            }
+            if !h.tags.is_empty() {
+                println!("  {:<9}{}", "tags", h.tags.join(", "));
+            }
         }
         HostCmd::Remove { host } => {
             let r = find::<Host>(store, &host, |h| &h.name)?;
