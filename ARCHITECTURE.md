@@ -42,7 +42,7 @@ crates/
   portal-server-setup/     distro detection, plan/diff/apply/rollback for sshd, vsftpd, firewall
   portal-ffi/              flutter_rust_bridge API surface (the only crate allowed `unsafe`)
   portal-cli/              `portal` binary
-  portal-server/           `portal-server` privileged helper binary (Linux)
+  portal-server/           `portal-server` privileged helper binary (Linux and Windows)
 app/                       Flutter app (Linux, Android; Windows in Phase 6)
 packaging/                 flatpak manifest, debian/, PKGBUILD (Phase 2/5)
 install.sh                 Phase 2
@@ -142,6 +142,23 @@ time and pick up again from a saved checkpoint, so iOS's short background window
   Alternatives considered: a D-Bus system service with polkit (cleanest, but more code and needs a system install
   anyway), or "copy this command into a terminal" (no sandbox hole, worse UX). Plan: opt-in flatpak-spawn now, with
   copy-command as the fallback when host access is off.
+
+### Windows helper (Phase 6)
+`portal-server.exe` has the same commands and the same plan, diff, confirm, apply and rollback flow. `portal-server-setup`
+picks an `OsBackend` (Linux distros, Windows) behind one trait, so the CLI and GUI stay the same.
+- **OpenSSH Server:** install the built-in optional feature (`Add-WindowsCapability -Online -Name OpenSSH.Server~~~~0.0.1.0`),
+  set the `sshd` service to automatic and start it. Config is `%ProgramData%\ssh\sshd_config`. Validate it with `sshd -t` and back it up first.
+  Key-only auth knows about `administrators_authorized_keys` (admins' keys go there, with strict ACLs). The default shell
+  (registry `HKLM\SOFTWARE\OpenSSH\DefaultShell`) is optional, and is backed up and restored.
+- **SFTP-only user:** `Match User` with `ForceCommand internal-sftp` and `ChrootDirectory`.
+- **FTP:** IIS FTP is heavy, so it's marked "later/maybe". Recommend SFTP instead.
+- **Firewall:** Windows Defender Firewall rules through `New-NetFirewallRule`, in rule group "Portal" so rollback removes
+  exactly our rules. Defaults to the Private profile, never Public.
+- **Elevation:** UAC (`runas`). The GUI is never elevated. Only `portal-server.exe apply` is, with one prompt. The plan file
+  is checked by hash, so the elevated process applies exactly what you saw.
+- **Lock-out guard:** same timed auto-rollback as on Linux.
+- **Packaging/testing:** ships in the Windows installer/zip (`install.ps1 -NoServerHelper` skips it). Tested in a Windows VM
+  if one can run, otherwise on the ROG, with your OK before each change.
 
 ## 8. Packaging and install
 

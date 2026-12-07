@@ -9,3 +9,4 @@ Missing: Flutter SDK, Android SDK/NDK + JDK 17 (Gradle/AGP wants 17 or 21, not 2
 cargo-deny / cargo-audit, clang/cmake/ninja/libgtk-3-dev (Flutter Linux), podman (not needed, docker is fine).
 Resources: 7.6 GiB RAM, ~2 GiB available; 74 GB free disk.
 Decision (2026-12-07): heavy builds (Flutter, Android, Flatpak) run on the laptop over SSH when it is on; only light cargo checks run on jarvis.
+Decision (2026-12-07): portal-server also supports Windows (OpenSSH Server, firewall, UAC), built in Phase 6. See ARCHITECTURE.md §7.

@@ -12,7 +12,7 @@
 > as root. Read the code and test it in a VM or sandbox before using it on a machine you care about.
 
 Cross-platform SSH / SFTP / FTP(S) client with end-to-end encrypted sync of hosts and snippets, a shared GUI (Flutter)
-and CLI (Rust), and a helper that sets up an SSH/SFTP/FTP server on Linux.
+and CLI (Rust), and a helper that sets up an SSH/SFTP/FTP server on Linux and Windows.
 
 **Status:** Phase 0 (design and skeleton). Nothing usable yet. See [ARCHITECTURE.md](ARCHITECTURE.md) and [SECURITY.md](SECURITY.md).
 
