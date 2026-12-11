@@ -18,7 +18,7 @@ resize, raw terminal mode. `portal ssh HOST`.
 
 New crate, the format in `docs/vault-format.md`:
 
-- Argon2id (64 MiB, 3 passes, 1 lane by default) derives a KEK from the master
+- Argon2id (19 MiB, 2 passes, 1 lane by default) derives a KEK from the master
   password.
 - The KEK unwraps a random 256-bit vault key (DEK) with XChaCha20-Poly1305.
 - Two subkeys come from the DEK with HMAC-SHA256: a record key and a blind key.
@@ -83,18 +83,33 @@ request waits for the Flutter app (Phase 2).
 5. **`Store::update(record, body)`** was added so the CLI can save an edited host
    with the right `rev` and clock.
 
-## Open questions for the user
+## Answers from the user (2026-12-11)
 
-1. **Argon2 cost on phones.** 64 MiB and 3 passes is a desktop default. Android
-   may need a lower cost (or a one-time device benchmark). Nothing is decided.
-2. **`portal ssh` and saved passwords.** Today the CLI asks before saving. A
-   `--save-password` flag on `portal ssh` (save without asking) would be quieter
-   but easier to misuse. Tell me which you want.
-3. **Vault unlock UX.** Where should the master password be asked for the first
-   time, and for how long should the DEK live in the secret store? (Phase 4.)
+1. **Argon2 cost on phones.** The user did not know what the question meant, so
+   the choice is mine. A vault is opened on phones and on desktops, so one cost
+   must fit the smallest device. The default is now Argon2id m=19 MiB, t=2, p=1,
+   the OWASP baseline for devices with little memory. It was 64 MiB and 3 passes
+   (a desktop value) in the first version of this branch. The cost is stored in
+   `vault.json`, so an old vault keeps its own cost and a new one can use more.
+   Measured on the build machine (release build): 22 ms to create and 21 ms to
+   unlock with the default cost.
+2. **`portal ssh` and saved passwords: no silent save.** The CLI keeps asking
+   `Save this password for next time? [y/N]` after a login with a typed
+   password. There is no `--save-password` flag on `portal ssh`. To save a
+   password without a question, use `portal hosts add --save-password` or
+   `portal hosts set-password`.
+3. **Vault unlock: at the first key or host.** The master password is asked when
+   the vault is first created, which is when the user creates an SSH key or adds
+   a host. After that the DEK is cached in the OS secret store, so the same
+   device does not ask again; `portal vault lock` (Phase 4) will delete the
+   cached DEK. Nothing is wired yet: the vault is still a library in this step,
+   so this is the plan for Phase 4, not code that exists today.
 
 ## What was not verified
 
+- The Argon2 default (19 MiB, 2 passes) was not timed on a phone. It is the
+  published OWASP baseline for memory-limited devices, but this repository has
+  no Android build yet to measure it.
 - No real SSH login was made from this build. The SSH code is unchanged from
   step 2 apart from how the password is supplied.
 - No real Secret Service ran in the build container, so `KeyringStore` is
