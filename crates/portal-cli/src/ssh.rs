@@ -145,12 +145,14 @@ impl Drop for RawGuard {
     }
 }
 
-pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Result<i32> {
-    let mut rec = crate::find::<Host>(store, query, |h| &h.name)?;
+/// Log in to a saved host. This does the host-key check, uses a saved password
+/// when there is one, asks when needed, and saves a new host key or password.
+pub(crate) async fn connect(
+    store: &Store,
+    rec: &mut portal_model::Record<Host>,
+    identity: Option<PathBuf>,
+) -> Result<ssh::SshSession> {
     let host = rec.body.clone().expect("live record");
-    if !matches!(host.protocol.0.as_str(), "ssh" | "sftp") {
-        anyhow::bail!("{} is an {} host, not SSH", host.name, host.protocol);
-    }
     let known: Vec<KnownHost> = store
         .list::<KnownHost>()?
         .into_iter()
@@ -189,7 +191,7 @@ pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Resul
         let mut st = password_use.lock().expect("lock poisoned");
         (st.saved_used, st.typed.take())
     };
-    offer_to_save(store, &mut rec, &host, saved_used, typed)?;
+    offer_to_save(store, rec, &host, saved_used, typed)?;
 
     if let Some(k) = &session.new_known_host {
         store
@@ -206,6 +208,16 @@ pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Resul
             .context("saving host key")?;
         eprintln!("Saved the key for {}:{}.", k.host, k.port);
     }
+    Ok(session)
+}
+
+pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Result<i32> {
+    let mut rec = crate::find::<Host>(store, query, |h| &h.name)?;
+    let host = rec.body.clone().expect("live record");
+    if !matches!(host.protocol.0.as_str(), "ssh" | "sftp") {
+        anyhow::bail!("{} is an {} host, not SSH", host.name, host.protocol);
+    }
+    let session = connect(store, &mut rec, identity).await?;
 
     let (tx, rx) = mpsc::channel::<ShellInput>(64);
 
