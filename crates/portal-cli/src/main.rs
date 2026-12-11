@@ -3,7 +3,10 @@
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use portal_config::Store;
-use portal_model::{Auth, Host, KnownHost, Protocol, Record, RecordBody, Snippet, SnippetVar};
+use portal_config::secret::{KeyringStore, SecretStore};
+use portal_model::{
+    Auth, Host, KnownHost, Protocol, Record, RecordBody, SecretRef, Snippet, SnippetVar,
+};
 
 mod ssh;
 use std::collections::BTreeMap;
@@ -67,6 +70,9 @@ enum HostCmd {
         user: Option<String>,
         #[arg(long, value_enum, default_value = "agent")]
         auth: AuthArg,
+        /// Ask for the password now and save it in the system secret store
+        #[arg(long)]
+        save_password: bool,
         #[arg(long, default_value = "")]
         folder: String,
         #[arg(short, long = "tag")]
@@ -88,6 +94,10 @@ enum HostCmd {
     /// Remove a host (by name or short id)
     #[command(alias = "rm")]
     Remove { host: String },
+    /// Ask for a new password and save it for this host
+    SetPassword { host: String },
+    /// Delete the saved password for this host (keep asking at each login)
+    ForgetPassword { host: String },
 }
 
 #[derive(Subcommand)]
@@ -225,6 +235,7 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
             protocol,
             user,
             auth,
+            save_password,
             folder,
             tags,
         } => {
@@ -244,8 +255,27 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                 Some(p) => p,
                 None => bail!("unknown protocol `{protocol}`; give --port"),
             };
+            // Save the password first: if the secret store fails, no host is created.
+            let secret = if save_password {
+                if !matches!(auth, AuthArg::Password) {
+                    bail!("--save-password needs --auth password");
+                }
+                let password = rpassword::prompt_password(format!("Password for {name}: "))
+                    .context("reading the password")?;
+                if password.is_empty() {
+                    bail!("no password entered");
+                }
+                let secret = SecretRef::new();
+                KeyringStore::new()
+                    .set(secret, &password)
+                    .context("saving the password in the system secret store")?;
+                println!("Saved the password for {name} in the system secret store.");
+                Some(secret)
+            } else {
+                None
+            };
             let auth = match auth {
-                AuthArg::Password => Auth::Password { secret: None },
+                AuthArg::Password => Auth::Password { secret },
                 AuthArg::Agent => Auth::Agent,
             };
             let rec = store.create(Host {
@@ -325,7 +355,63 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
             store.delete::<Host>(r.id)?;
             println!("removed {}", r.id);
         }
+        HostCmd::SetPassword { host } => set_password(store, &host)?,
+        HostCmd::ForgetPassword { host } => forget_password(store, &host)?,
     }
+    Ok(())
+}
+
+/// Ask for a password and save it, replacing any saved one.
+fn set_password(store: &Store, host: &str) -> Result<()> {
+    let mut rec = find::<Host>(store, host, |h| &h.name)?;
+    let mut body = rec.body.clone().expect("live record");
+    let password = rpassword::prompt_password(format!("Password for {}: ", body.name))
+        .context("reading the password")?;
+    if password.is_empty() {
+        bail!("no password entered");
+    }
+    let secrets = KeyringStore::new();
+    let previous = match &body.auth {
+        Auth::Password { secret } => *secret,
+        other => {
+            let was = match other {
+                Auth::Agent => "the SSH agent".to_string(),
+                Auth::Key { key } => format!("the key {}", key.label),
+                Auth::Password { .. } => unreachable!(),
+            };
+            println!("{} used {was}; it now uses a saved password.", body.name);
+            None
+        }
+    };
+    let secret = previous.unwrap_or_default();
+    secrets
+        .set(secret, &password)
+        .context("saving the password in the system secret store")?;
+    body.auth = Auth::Password {
+        secret: Some(secret),
+    };
+    store.update(&mut rec, body)?;
+    println!("Saved the password for {host}.");
+    Ok(())
+}
+
+fn forget_password(store: &Store, host: &str) -> Result<()> {
+    let mut rec = find::<Host>(store, host, |h| &h.name)?;
+    let mut body = rec.body.clone().expect("live record");
+    let secret = match body.auth {
+        Auth::Password { secret } => secret,
+        _ => bail!("{host} does not use a password"),
+    };
+    let Some(secret) = secret else {
+        println!("No saved password for {host}.");
+        return Ok(());
+    };
+    KeyringStore::new()
+        .delete(secret)
+        .context("deleting the saved password")?;
+    body.auth = Auth::Password { secret: None };
+    store.update(&mut rec, body)?;
+    println!("Forgot the saved password for {host}.");
     Ok(())
 }
 
