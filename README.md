@@ -14,10 +14,11 @@
 Cross-platform SSH / SFTP / FTP(S) client with end-to-end encrypted sync of hosts and snippets, a shared GUI (Flutter)
 and CLI (Rust), and a helper that sets up an SSH/SFTP/FTP server on Linux and Windows.
 
-**Status:** Phase 1 (core and CLI). The data model, the local store, the SSH terminal, the vault crypto and
-saved passwords work. The GUI, file transfer, sync and the server helper are not built yet. See
-[ARCHITECTURE.md](ARCHITECTURE.md), [docs/phase-1.md](docs/phase-1.md), [docs/vault-format.md](docs/vault-format.md)
-and [SECURITY.md](SECURITY.md).
+**Status:** core and CLI. The data model, the local store, the SSH terminal, the vault crypto, saved passwords,
+and SFTP browse, download and upload with a resumable queue work. The GUI, sync and the server helper are not
+built yet. See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/phase-1.md](docs/phase-1.md),
+[docs/file-transfer.md](docs/file-transfer.md), [docs/vault-format.md](docs/vault-format.md) and
+[SECURITY.md](SECURITY.md).
 
 ## Build (dev)
 

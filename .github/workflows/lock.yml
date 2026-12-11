@@ -1,0 +1,34 @@
+name: lock
+
+# Temporary: resolves Cargo.lock after russh-sftp was added. Delete after the
+# lock update is on the branch.
+on:
+  push:
+    branches: [freebuff/phase-1]
+
+permissions:
+  contents: write
+
+jobs:
+  lock:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: freebuff/phase-1
+      - name: Resolve the lock file
+        run: cargo metadata --format-version 1 > /dev/null
+      - name: Commit the lock if it changed
+        run: |
+          if git diff --quiet -- Cargo.lock; then
+            echo "Cargo.lock is already correct"
+            exit 0
+          fi
+          git config user.name GoboVR
+          git config user.email 113143929+GoboVR@users.noreply.github.com
+          git add Cargo.lock
+          git commit -m "Update Cargo.lock for russh-sftp
+
+🤖 Generated with Codebuff
+Co-Authored-By: Codebuff <noreply@codebuff.com>"
+          git push
