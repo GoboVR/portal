@@ -70,6 +70,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 /// Argon2id cost. The values are stored in `vault.json`, so they can be raised
 /// later without breaking old vaults.
+///
+/// One vault is opened on phones and on desktops, so the default must fit the
+/// smallest device. A per-device cost would make a vault that a phone can open
+/// and a desktop cannot, or the other way round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KdfCost {
     /// Memory in KiB.
@@ -83,9 +87,10 @@ pub struct KdfCost {
 impl Default for KdfCost {
     fn default() -> Self {
         Self {
-            // 64 MiB, 3 passes, 1 lane, as specified in ARCHITECTURE.md §4.
-            memory_kib: 64 * 1024,
-            time: 3,
+            // 19 MiB, 2 passes, 1 lane: the OWASP Argon2id baseline for devices
+            // with little memory. See ARCHITECTURE.md §4 and docs/phase-1.md.
+            memory_kib: 19 * 1024,
+            time: 2,
             parallelism: 1,
         }
     }
@@ -150,8 +155,8 @@ impl VaultFile {
         Self::create_with(KdfCost::default(), password)
     }
 
-    /// Like [`VaultFile::create`], with an explicit KDF cost (tests, or a higher
-    /// cost on a fast machine).
+    /// Like [`VaultFile::create`], with an explicit KDF cost (tests, or a vault
+    /// made on purpose with a higher cost).
     pub fn create_with(cost: KdfCost, password: &str) -> Result<(Self, VaultKey)> {
         check_password(password)?;
         let dek = random_array::<KEY_LEN>()?;
@@ -560,6 +565,23 @@ mod tests {
         };
         file.wrapped_dek.ct.replace_range(..1, &first.to_string());
         assert!(matches!(file.unlock("pw"), Err(Error::WrongPassword)));
+    }
+
+    /// Not part of the normal test run. Prints how long one create and one
+    /// unlock take with the real default cost on this machine:
+    /// `cargo test -p portal-crypto --release -- --ignored --nocapture default_cost_timing`
+    #[test]
+    #[ignore]
+    fn default_cost_timing() {
+        let start = std::time::Instant::now();
+        let (file, _) = VaultFile::create("password").expect("create vault");
+        let created = start.elapsed();
+        let start = std::time::Instant::now();
+        file.unlock("password").expect("unlock");
+        println!(
+            "default cost (m=19 MiB, t=2, p=1): create {created:?}, unlock {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
