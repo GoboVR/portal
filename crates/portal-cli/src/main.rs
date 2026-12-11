@@ -68,14 +68,23 @@ enum Cmd {
         #[arg(short = 'i', long)]
         identity: Option<std::path::PathBuf>,
     },
-    /// Show the transfer queue
-    Transfers,
+    /// Show the transfer queue, or clear the finished jobs from it
+    Transfers {
+        #[command(subcommand)]
+        cmd: Option<TransfersCmd>,
+    },
     /// Continue every queued transfer that is not done
     Resume {
         /// Private key file to try first
         #[arg(short = 'i', long)]
         identity: Option<std::path::PathBuf>,
     },
+}
+
+#[derive(Subcommand)]
+enum TransfersCmd {
+    /// Remove the jobs that are done (failed ones stay for `portal resume`)
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -215,7 +224,13 @@ fn main() -> Result<()> {
             remote.as_deref(),
             identity,
         ))?),
-        Cmd::Transfers => std::process::exit(files::list(&store)?),
+        Cmd::Transfers { cmd } => {
+            let code = match cmd {
+                Some(TransfersCmd::Clear) => files::clear(&store)?,
+                None => files::list(&store)?,
+            };
+            std::process::exit(code);
+        }
         Cmd::Resume { identity } => {
             std::process::exit(block_on(files::resume(&store, identity))?);
         }
