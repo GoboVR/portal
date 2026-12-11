@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 portal-model = { version = "0.0.1", path = "../portal-model" }
 russh = "0.66"
+russh-sftp = "4.0.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 zeroize = "1.9.2"
