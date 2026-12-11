@@ -23,3 +23,7 @@ zeroize = { version = "1.9.2", features = ["derive"] }
 
 [dev-dependencies]
 hex = "0.4.3"
+# The tests build record ids with `Uuid::now_v7()`, which needs the `v7`
+# feature. Without this line the tests only compile inside a workspace build,
+# where `portal-model` turns the feature on for everyone.
+uuid = { version = "1.26.1", features = ["v7"] }
