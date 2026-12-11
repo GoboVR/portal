@@ -1,5 +1,6 @@
 //! `portal ls`, `get`, `put`, `transfers`: SFTP files and the transfer queue.
 
+use crate::outln;
 use anyhow::{Context, Result, anyhow, bail};
 use portal_config::Store;
 use portal_model::{Host, Record};
@@ -46,15 +47,15 @@ pub async fn ls(
         None => sftp.home().to_string(),
     };
     let entries = sftp.list(&dir).await?;
-    println!("{dir}");
+    outln!("{dir}");
     if entries.is_empty() {
-        println!("  (empty)");
+        outln!("  (empty)");
     }
     for entry in entries {
         if entry.is_dir {
-            println!("  {:<40}       dir", format!("{}/", entry.name));
+            outln!("  {:<40}       dir", format!("{}/", entry.name));
         } else {
-            println!("  {:<40} {:>9}", entry.name, human(entry.size));
+            outln!("  {:<40} {:>9}", entry.name, human(entry.size));
         }
     }
     sftp.close().await.ok();
@@ -99,7 +100,7 @@ pub async fn get(
         remote.clone(),
         size,
     ))?;
-    println!(
+    outln!(
         "downloading {remote} -> {} ({})",
         local.display(),
         human(size)
@@ -149,7 +150,7 @@ pub async fn put(
         remote.clone(),
         size,
     ))?;
-    println!(
+    outln!(
         "uploading {} -> {remote} ({})",
         local.display(),
         human(size)
@@ -164,11 +165,11 @@ pub async fn put(
 pub fn list(store: &Store) -> Result<i32> {
     let queue = queue(store)?;
     if queue.is_empty() {
-        println!("no transfers yet");
+        outln!("no transfers yet");
         return Ok(0);
     }
     for job in queue.jobs() {
-        println!(
+        outln!(
             "{}  {:<4} {:<8} {:>9} / {:<9} {:<12} {}",
             crate::short(&job.id),
             job.direction.short(),
@@ -178,9 +179,9 @@ pub fn list(store: &Store) -> Result<i32> {
             job.host,
             job.remote
         );
-        println!("      local: {}", job.local.display());
+        outln!("      local: {}", job.local.display());
         if let Some(e) = &job.error {
-            println!("      {e}");
+            outln!("      {e}");
         }
     }
     Ok(0)
@@ -191,8 +192,8 @@ pub fn list(store: &Store) -> Result<i32> {
 pub fn clear(store: &Store) -> Result<i32> {
     let mut queue = queue(store)?;
     match queue.clear_finished()? {
-        0 => println!("no finished transfers to clear"),
-        n => println!("cleared {n} finished transfer(s)"),
+        0 => outln!("no finished transfers to clear"),
+        n => outln!("cleared {n} finished transfer(s)"),
     }
     Ok(0)
 }
@@ -202,7 +203,7 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
     let mut queue = queue(store)?;
     let pending = queue.pending();
     if pending.is_empty() {
-        println!("nothing to resume");
+        outln!("nothing to resume");
         return Ok(0);
     }
     let mut failed = 0;
@@ -239,7 +240,7 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
                 continue;
             }
         };
-        println!(
+        outln!(
             "resuming {} {} at {}",
             job.direction.as_str(),
             job.remote,
