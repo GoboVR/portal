@@ -27,8 +27,7 @@ jobs:
           git config user.name GoboVR
           git config user.email 113143929+GoboVR@users.noreply.github.com
           git add Cargo.lock
-          git commit -m "Update Cargo.lock for russh-sftp
-
-🤖 Generated with Codebuff
-Co-Authored-By: Codebuff <noreply@codebuff.com>"
+          git commit -m "Update Cargo.lock for russh-sftp" \
+            -m "🤖 Generated with Codebuff" \
+            -m "Co-Authored-By: Codebuff <noreply@codebuff.com>"
           git push
