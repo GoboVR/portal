@@ -83,9 +83,11 @@ GUI and CLI share this store and use a lock file for concurrent writers.
 
 ## 4. Sync and crypto design
 
-**Key hierarchy.** master password → Argon2id (m=64 MiB, t=3, p=1, 16-byte salt; parameters stored in the header,
+**Key hierarchy.** master password → Argon2id (m=19 MiB, t=2, p=1, 16-byte salt; parameters stored in the header,
 so they can be raised later) → KEK → unwraps a random 256-bit **vault key** (DEK). Changing the password only
-re-wraps the DEK. The DEK is cached in the OS secret store so you don't have to type the password every time.
+re-wraps the DEK. The cost is the OWASP baseline for devices with little memory, because one vault is opened on
+phones and desktops alike. The password is asked when the vault is first created (the first key or host), and the
+DEK is cached in the OS secret store so you don't have to type the password every time.
 
 **Format `PORTAL-VAULT v1`** (documented in docs/vault-format.md in Phase 4):
 - `vault.json` (plaintext): `{version:1, kdf:{alg:"argon2id",m,t,p,salt}, wrapped_dek:{nonce,ct}}`
