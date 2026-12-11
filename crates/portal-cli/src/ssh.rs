@@ -3,10 +3,14 @@
 use anyhow::{Context, Result};
 use crossterm::terminal;
 use portal_config::Store;
-use portal_model::{Host, KnownHost};
-use portal_proto::ssh::{self, ConnectOptions, ServerKey, ShellInput, TermSize, TrustDecision};
+use portal_config::secret::{KeyringStore, SecretStore};
+use portal_model::{Auth, Host, KnownHost, SecretRef};
+use portal_proto::ssh::{
+    self, ConnectOptions, PasswordPrompt, ServerKey, ShellInput, TermSize, TrustDecision,
+};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 use zeroize::Zeroizing;
@@ -38,6 +42,96 @@ fn ask_password(prompt: &str) -> Option<Zeroizing<String>> {
         .map(Zeroizing::new)
 }
 
+fn ask_yes_no(prompt: &str) -> bool {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// Passwords tried during one login: the saved one once, then typed ones.
+#[derive(Default)]
+struct PasswordUse {
+    saved: Option<Zeroizing<String>>,
+    /// True when the saved password was handed to the SSH layer.
+    saved_used: bool,
+    /// The last password the user typed, kept so it can be offered for saving.
+    typed: Option<Zeroizing<String>>,
+}
+
+impl PasswordUse {
+    /// Hand out the saved password, once.
+    fn take_saved(&mut self) -> Option<Zeroizing<String>> {
+        let pw = self.saved.take();
+        if pw.is_some() {
+            self.saved_used = true;
+        }
+        pw
+    }
+}
+
+/// Build the SSH password prompt: try the saved password silently, then ask.
+fn password_prompt(saved: Option<Zeroizing<String>>) -> (PasswordPrompt, Arc<Mutex<PasswordUse>>) {
+    let state = Arc::new(Mutex::new(PasswordUse {
+        saved,
+        ..PasswordUse::default()
+    }));
+    let for_prompt = state.clone();
+    let prompt: PasswordPrompt = Box::new(move |text: &str| {
+        if let Some(pw) = for_prompt.lock().expect("lock poisoned").take_saved() {
+            return Some(pw);
+        }
+        let pw = ask_password(text)?;
+        for_prompt.lock().expect("lock poisoned").typed = Some(pw.clone());
+        Some(pw)
+    });
+    (prompt, state)
+}
+
+/// After a successful login, offer to save a typed password (or fix a rejected one).
+fn offer_to_save(
+    store: &Store,
+    rec: &mut portal_model::Record<Host>,
+    host: &Host,
+    saved_used: bool,
+    typed: Option<Zeroizing<String>>,
+) -> Result<()> {
+    let Some(password) = typed else {
+        return Ok(());
+    };
+    if !matches!(host.auth, Auth::Password { .. }) {
+        return Ok(());
+    }
+    let previous = match &host.auth {
+        Auth::Password { secret } => *secret,
+        _ => None,
+    };
+    let question = if saved_used {
+        "The saved password was rejected. Save the new one? [y/N]: "
+    } else {
+        "Save this password for next time? [y/N]: "
+    };
+    if !ask_yes_no(question) {
+        return Ok(());
+    }
+    let secret = previous.unwrap_or_else(SecretRef::new);
+    let mut body = host.clone();
+    if let Err(e) = KeyringStore::new().set(secret, &password) {
+        // The login already worked; do not fail the session for a save problem.
+        eprintln!("Could not save the password: {e}");
+        return Ok(());
+    }
+    body.auth = Auth::Password {
+        secret: Some(secret),
+    };
+    store.update(rec, body)?;
+    eprintln!("Saved the password for {}.", host.name);
+    Ok(())
+}
+
 fn term_size() -> TermSize {
     let (cols, rows) = terminal::size().unwrap_or((80, 24));
     TermSize {
@@ -55,8 +149,8 @@ impl Drop for RawGuard {
 }
 
 pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Result<i32> {
-    let rec = crate::find::<Host>(store, query, |h| &h.name)?;
-    let host = rec.body.expect("live record");
+    let mut rec = crate::find::<Host>(store, query, |h| &h.name)?;
+    let host = rec.body.clone().expect("live record");
     if !matches!(host.protocol.0.as_str(), "ssh" | "sftp") {
         anyhow::bail!("{} is an {} host, not SSH", host.name, host.protocol);
     }
@@ -66,17 +160,39 @@ pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Resul
         .filter_map(|r| r.body)
         .collect();
 
+    // A saved password stays on this device. If the secret store is not
+    // available, say so and just ask, instead of failing the login.
+    let saved = match &host.auth {
+        Auth::Password {
+            secret: Some(secret),
+        } => match KeyringStore::new().get(*secret) {
+            Ok(pw) => pw,
+            Err(e) => {
+                eprintln!("Could not read the saved password: {e}");
+                None
+            }
+        },
+        _ => None,
+    };
+    let (password_prompt, password_use) = password_prompt(saved);
+
     let session = ssh::connect(
         &host,
         ConnectOptions {
             known_hosts: known,
             trust_prompt: Box::new(ask_trust),
-            password_prompt: Box::new(ask_password),
+            password_prompt,
             identity_file: identity,
             connect_timeout: Duration::from_secs(15),
         },
     )
     .await?;
+
+    let (saved_used, typed) = {
+        let mut st = password_use.lock().expect("lock poisoned");
+        (st.saved_used, st.typed.take())
+    };
+    offer_to_save(store, &mut rec, &host, saved_used, typed)?;
 
     if let Some(k) = &session.new_known_host {
         store
@@ -148,4 +264,31 @@ pub async fn run(store: &Store, query: &str, identity: Option<PathBuf>) -> Resul
     drop(guard);
     let _ = session.close().await;
     Ok(status?.map(|s| s as i32).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_password_is_handed_out_once() {
+        let mut st = PasswordUse {
+            saved: Some(Zeroizing::new("saved".into())),
+            ..PasswordUse::default()
+        };
+        assert_eq!(
+            st.take_saved().as_deref().map(String::as_str),
+            Some("saved")
+        );
+        assert!(st.saved_used);
+        assert!(st.take_saved().is_none());
+        assert!(st.saved_used);
+    }
+
+    #[test]
+    fn no_saved_password_leaves_the_flag_clear() {
+        let mut st = PasswordUse::default();
+        assert!(st.take_saved().is_none());
+        assert!(!st.saved_used);
+    }
 }
