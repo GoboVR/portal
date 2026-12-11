@@ -11,11 +11,13 @@ workspace = true
 
 [dependencies]
 directories = "6.0.0"
+keyring = "4.2.0"
 portal-model = { version = "0.0.1", path = "../portal-model" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 uuid = "1.26.1"
+zeroize = "1.9.2"
 
 [dev-dependencies]
 tempfile = "3.27.0"
