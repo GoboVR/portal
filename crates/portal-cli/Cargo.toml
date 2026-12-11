@@ -20,6 +20,7 @@ crossterm = "0.29.0"
 portal-config = { version = "0.0.1", path = "../portal-config" }
 portal-model = { version = "0.0.1", path = "../portal-model" }
 portal-proto = { version = "0.0.1", path = "../portal-proto" }
+portal-transfer = { version = "0.0.1", path = "../portal-transfer" }
 rpassword = "7.5.5"
 serde_json = "1.0.157"
 tokio = { version = "1.54.1", features = ["full"] }

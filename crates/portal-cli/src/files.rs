@@ -1,0 +1,296 @@
+//! `portal ls`, `get`, `put`, `transfers`: SFTP files and the transfer queue.
+
+use anyhow::{Context, Result, anyhow, bail};
+use portal_config::Store;
+use portal_model::Host;
+use portal_proto::sftp::Sftp;
+use portal_transfer::{Direction, Job, Queue, SAVE_EVERY};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+/// The queue file lives next to the records, so it is private to the user.
+fn queue(store: &Store) -> Result<Queue> {
+    Queue::open(store.root().join("transfers.json")).context("opening the transfer queue")
+}
+
+/// List a remote directory.
+pub async fn ls(
+    store: &Store,
+    host: &str,
+    path: Option<&str>,
+    identity: Option<PathBuf>,
+) -> Result<i32> {
+    let mut rec = crate::find::<Host>(store, host, |h| &h.name)?;
+    let session = crate::ssh::connect(store, &mut rec, identity).await?;
+    let sftp = session.open_sftp().await.context("opening SFTP")?;
+    let dir = match path {
+        Some(p) => p.to_string(),
+        None => sftp.home().to_string(),
+    };
+    let entries = sftp.list(&dir).await?;
+    println!("{dir}");
+    if entries.is_empty() {
+        println!("  (empty)");
+    }
+    for entry in entries {
+        if entry.is_dir {
+            println!("  {:<40}       dir", format!("{}/", entry.name));
+        } else {
+            println!("  {:<40} {:>9}", entry.name, human(entry.size));
+        }
+    }
+    sftp.close().await.ok();
+    session.close().await.ok();
+    Ok(0)
+}
+
+/// Download one file. A stopped download stays in the queue.
+pub async fn get(
+    store: &Store,
+    host: &str,
+    remote: &str,
+    local: Option<&str>,
+    identity: Option<PathBuf>,
+) -> Result<i32> {
+    let mut rec = crate::find::<Host>(store, host, |h| &h.name)?;
+    let host_id = rec.id;
+    let host_name = rec
+        .body
+        .as_ref()
+        .map(|h| h.name.clone())
+        .unwrap_or_default();
+    let session = crate::ssh::connect(store, &mut rec, identity).await?;
+    let sftp = session.open_sftp().await.context("opening SFTP")?;
+
+    let remote = sftp.resolve(remote);
+    let size = sftp
+        .size(&remote)
+        .await?
+        .ok_or_else(|| anyhow!("{remote} is not there"))?;
+    let local = match local {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(file_name(Path::new(&remote))),
+    };
+    let mut queue = queue(store)?;
+    let id = queue.add(Job::new(
+        host_id,
+        host_name,
+        Direction::Download,
+        local.clone(),
+        remote.clone(),
+        size,
+    ))?;
+    println!(
+        "downloading {remote} -> {} ({})",
+        local.display(),
+        human(size)
+    );
+    let code = run_job(&mut queue, &sftp, id).await?;
+    sftp.close().await.ok();
+    session.close().await.ok();
+    Ok(code)
+}
+
+/// Upload one file. A stopped upload stays in the queue.
+pub async fn put(
+    store: &Store,
+    host: &str,
+    local: &str,
+    remote: Option<&str>,
+    identity: Option<PathBuf>,
+) -> Result<i32> {
+    let local = PathBuf::from(local);
+    let meta =
+        std::fs::metadata(&local).with_context(|| format!("{}: not readable", local.display()))?;
+    if !meta.is_file() {
+        bail!("{} is not a regular file", local.display());
+    }
+    let mut rec = crate::find::<Host>(store, host, |h| &h.name)?;
+    let host_id = rec.id;
+    let host_name = rec
+        .body
+        .as_ref()
+        .map(|h| h.name.clone())
+        .unwrap_or_default();
+    let session = crate::ssh::connect(store, &mut rec, identity).await?;
+    let sftp = session.open_sftp().await.context("opening SFTP")?;
+
+    let remote = match remote {
+        Some(p) => sftp.resolve(p),
+        None => sftp.resolve(file_name(&local)),
+    };
+    let size = meta.len();
+    let mut queue = queue(store)?;
+    let id = queue.add(Job::new(
+        host_id,
+        host_name,
+        Direction::Upload,
+        local.clone(),
+        remote.clone(),
+        size,
+    ))?;
+    println!(
+        "uploading {} -> {remote} ({})",
+        local.display(),
+        human(size)
+    );
+    let code = run_job(&mut queue, &sftp, id).await?;
+    sftp.close().await.ok();
+    session.close().await.ok();
+    Ok(code)
+}
+
+/// Show the queue.
+pub fn list(store: &Store) -> Result<i32> {
+    let queue = queue(store)?;
+    if queue.is_empty() {
+        println!("no transfers yet");
+        return Ok(0);
+    }
+    for job in queue.jobs() {
+        println!(
+            "{}  {:<4} {:<8} {:>9} / {:<9} {:<12} {}",
+            crate::short(&job.id),
+            job.direction.short(),
+            job.state.as_str(),
+            human(job.done),
+            human(job.size),
+            job.host,
+            job.remote
+        );
+        println!("      local: {}", job.local.display());
+        if let Some(e) = &job.error {
+            println!("      {e}");
+        }
+    }
+    Ok(0)
+}
+
+/// Continue every job that is not done, one host connection at a time.
+pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
+    let mut queue = queue(store)?;
+    let pending = queue.pending();
+    if pending.is_empty() {
+        println!("nothing to resume");
+        return Ok(0);
+    }
+    let mut failed = 0;
+    for id in pending {
+        let Some(job) = queue.get(id).cloned() else {
+            continue;
+        };
+        let mut rec = match store.get::<Host>(job.host_id) {
+            Ok(rec) => rec,
+            Err(e) => {
+                eprintln!("{}: {e}", job.host);
+                failed += 1;
+                continue;
+            }
+        };
+        let session = match crate::ssh::connect(store, &mut rec, identity.clone()).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}: {e}", job.host);
+                failed += 1;
+                continue;
+            }
+        };
+        let sftp = match session.open_sftp().await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("{}: {e}", job.host);
+                failed += 1;
+                continue;
+            }
+        };
+        println!(
+            "resuming {} {} at {}",
+            job.direction.as_str(),
+            job.remote,
+            human(job.done)
+        );
+        if run_job(&mut queue, &sftp, id).await? != 0 {
+            failed += 1;
+        }
+        sftp.close().await.ok();
+        session.close().await.ok();
+    }
+    Ok(if failed == 0 { 0 } else { 1 })
+}
+
+/// Run one job and copy its state into the queue as it goes.
+async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
+    let mut job = queue.get(id).cloned().expect("job is in the queue");
+    let mut printed = job.done;
+    let outcome = {
+        let mut save_job = |j: &Job| {
+            if let Some(q) = queue.get_mut(j.id) {
+                q.done = j.done;
+                q.state = j.state;
+                q.error = j.error.clone();
+                q.updated_at = j.updated_at;
+            }
+            let _ = queue.save();
+            if j.done.saturating_sub(printed) >= SAVE_EVERY {
+                printed = j.done;
+                eprint!("\r  {} / {}", human(j.done), human(j.size));
+            }
+        };
+        portal_transfer::run(sftp, &mut job, &mut save_job).await
+    };
+    match outcome {
+        Ok(_) => {
+            let _ = queue.save();
+            eprintln!("\rdone: {} bytes for {}", job.done, job.remote);
+            Ok(0)
+        }
+        Err(e) => {
+            let _ = queue.save();
+            eprintln!("\r{e}");
+            eprintln!("the job stays in the queue; continue it with `portal resume`");
+            Ok(1)
+        }
+    }
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download")
+}
+
+fn human(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sizes_are_short_and_readable() {
+        assert_eq!(human(0), "0 B");
+        assert_eq!(human(1023), "1023 B");
+        assert_eq!(human(1024), "1.0 KiB");
+        assert_eq!(human(1536), "1.5 KiB");
+        assert_eq!(human(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    #[test]
+    fn remote_names_become_local_names() {
+        assert_eq!(file_name(Path::new("/var/log/syslog")), "syslog");
+        assert_eq!(file_name(Path::new("notes.txt")), "notes.txt");
+        assert_eq!(file_name(Path::new("/")), "download");
+    }
+}
