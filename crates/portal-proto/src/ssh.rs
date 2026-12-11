@@ -43,6 +43,8 @@ pub enum SshError {
     Keys(#[from] russh::keys::Error),
     #[error("SFTP error: {0}")]
     Sftp(String),
+    #[error("transfer stopped by the user")]
+    Cancelled,
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
