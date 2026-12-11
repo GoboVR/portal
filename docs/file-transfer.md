@@ -11,6 +11,7 @@ transfer stays in a queue and continues from the byte where it stopped.
 | `portal get HOST REMOTE [LOCAL]` | Download one file. The default local name is the remote file name. |
 | `portal put HOST LOCAL [REMOTE]` | Upload one file. The default remote path is the same name in the login directory. |
 | `portal transfers` | Show the queue. |
+| `portal transfers clear` | Remove the jobs that are done. Failed jobs stay. |
 | `portal resume` | Continue every queued job that is not done. |
 
 Every command takes `-i KEY` to try a private key file first. Hosts are found by
@@ -25,7 +26,9 @@ reports it.
 - Each job stores `done`, the number of bytes moved so far. That is the resume point.
 - Progress is written to the queue every 4 MiB (`SAVE_EVERY`), so a crash loses at most 4 MiB of progress.
 - **Download:** a new job replaces the local file. A job with `done > 0` appends to it.
-- **Upload:** the remote file is opened without truncation and the transfer starts at `done`.
+- **Upload:** a new job (`done == 0`) truncates the remote file, so a shorter file
+  leaves no old tail. A job with `done > 0` opens the remote file without
+  truncation and starts at `done`.
 - A job that ends before `size` bytes is `failed` with the byte count, so `resume` can try again.
 - The transfer stops with an error when the server closes the file early.
 
@@ -37,6 +40,9 @@ file.
 
 A job stores the host's record id, not its name, so renaming a host does not
 break a queued job. The name is kept only for display.
+
+`portal transfers clear` removes the jobs that are done. A failed job stays, so
+`portal resume` can try it again. A running job is never removed.
 
 ## Limits, on purpose
 
@@ -54,8 +60,9 @@ No SSH or SFTP server was reachable from the cloud session where this was
 written, so **no transfer ran against a real server**. What is covered by tests:
 
 - path resolving (`~`, relative, absolute, root home)
-- queue save and load, job states, pending filter, a broken queue file
+- queue save and load, job states, pending filter, clear finished, a broken queue file
 - size formatting and local file names
 
-Not covered: the SFTP calls themselves, resume against a real server, and a
-dropped connection in the middle of a file.
+Not covered: the SFTP calls themselves, resume against a real server, a
+dropped connection in the middle of a file, and a fresh upload that replaces a
+longer remote file.
