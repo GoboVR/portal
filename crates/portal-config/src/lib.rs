@@ -8,6 +8,10 @@
 //! ```
 //! Writes are atomic: write a temp file, fsync, rename, so a crash never leaves half a file.
 
+pub mod secret;
+
+pub use secret::{KeyringStore, SecretError, SecretStore};
+
 use portal_model::{DeviceId, Kind, Record, RecordBody};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -158,6 +162,12 @@ impl Store {
         let rec = Record::new(body, self.device);
         self.put(&rec)?;
         Ok(rec)
+    }
+
+    /// Replace a record body (an edit) and save it.
+    pub fn update<T: RecordBody>(&self, rec: &mut Record<T>, body: T) -> Result<()> {
+        rec.update(body, self.device);
+        self.put(rec)
     }
 
     /// Mark a record deleted (keeps a tombstone for sync).
