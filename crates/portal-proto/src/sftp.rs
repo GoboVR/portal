@@ -137,8 +137,9 @@ impl Sftp {
 
     /// Upload `local` to `remote`, starting at byte `start`.
     ///
-    /// The remote file is kept and overwritten from `start`, so a stopped
-    /// upload continues where it stopped.
+    /// With `start == 0` the remote file is replaced, so a shorter local file
+    /// leaves no old tail. With `start > 0` the remote file is overwritten from
+    /// that byte, so a stopped upload continues where it stopped.
     pub async fn upload(
         &self,
         local: &Path,
@@ -148,9 +149,15 @@ impl Sftp {
     ) -> Result<u64> {
         let remote = self.resolve(remote);
         let mut src = tokio::fs::File::open(local).await?;
+        // A fresh upload truncates; a resumed one must keep the bytes before `start`.
+        let flags = if start == 0 {
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE
+        } else {
+            OpenFlags::WRITE | OpenFlags::CREATE
+        };
         let mut dst = self
             .session
-            .open_with_flags(&remote, OpenFlags::WRITE | OpenFlags::CREATE)
+            .open_with_flags(&remote, flags)
             .await
             .map_err(|e| SshError::Sftp(format!("{remote}: {e}")))?;
         if start > 0 {
