@@ -9,8 +9,18 @@ use portal_model::{
 };
 
 mod files;
+mod out;
 mod ssh;
 use std::collections::BTreeMap;
+
+/// Print one line to stdout. A closed pipe (`portal ls … | head`) is not an
+/// error: the reader left on purpose, so the line is dropped.
+macro_rules! outln {
+    ($($arg:tt)*) => {
+        $crate::out::line(format_args!($($arg)*))?
+    };
+}
+pub(crate) use outln;
 
 #[derive(Parser)]
 #[command(name = "portal", version, about = "SSH / SFTP / FTP client")]
@@ -184,7 +194,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     let store = Store::open_default().context("opening Portal data")?;
     match cli.cmd {
-        Cmd::Where => println!("{}", store.root().display()),
+        Cmd::Where => outln!("{}", store.root().display()),
         Cmd::Hosts(c) => hosts(&store, c)?,
         Cmd::Snippets(c) => snippets(&store, c)?,
         Cmd::Ssh { host, identity } => {
@@ -294,7 +304,7 @@ fn known_hosts(store: &Store, cmd: KnownCmd) -> Result<()> {
         KnownCmd::List => {
             for r in store.list::<KnownHost>()? {
                 let k = r.body.as_ref().expect("live record");
-                println!("{}:{}  {}  {}", k.host, k.port, k.key_type, k.fingerprint);
+                outln!("{}:{}  {}  {}", k.host, k.port, k.key_type, k.fingerprint);
             }
         }
         KnownCmd::Remove { host } => {
@@ -315,7 +325,7 @@ fn known_hosts(store: &Store, cmd: KnownCmd) -> Result<()> {
                     n += 1;
                 }
             }
-            println!("removed {n} key(s) for {address}");
+            outln!("removed {n} key(s) for {address}");
         }
     }
     Ok(())
@@ -360,7 +370,7 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                 KeyringStore::new()
                     .set(secret, &password)
                     .context("saving the password in the system secret store")?;
-                println!("Saved the password for {name} in the system secret store.");
+                outln!("Saved the password for {name} in the system secret store.");
                 Some(secret)
             } else {
                 None
@@ -382,16 +392,16 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                 tunnels: vec![],
                 extra: BTreeMap::new(),
             })?;
-            println!("added {}", rec.id);
+            outln!("added {}", rec.id);
         }
         HostCmd::List { json } => {
             let list = store.list::<Host>()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                outln!("{}", serde_json::to_string_pretty(&list)?);
                 return Ok(());
             }
             if list.is_empty() {
-                println!("no hosts yet: portal hosts add NAME [user@]ADDRESS");
+                outln!("no hosts yet: portal hosts add NAME [user@]ADDRESS");
             }
             for r in list {
                 let h = r.body.as_ref().expect("live record");
@@ -400,7 +410,7 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                     .as_deref()
                     .map(|u| format!("{u}@"))
                     .unwrap_or_default();
-                println!(
+                outln!(
                     "{}  {:<20} {:<6} {user}{}:{}",
                     short(&r.id),
                     h.name,
@@ -413,7 +423,7 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
         HostCmd::Show { host, json } => {
             let r = find::<Host>(store, &host, |h| &h.name)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&r)?);
+                outln!("{}", serde_json::to_string_pretty(&r)?);
                 return Ok(());
             }
             let h = r.body.as_ref().expect("live record");
@@ -428,23 +438,26 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                 Auth::Password { secret: Some(_) } => "password (saved)".to_string(),
                 Auth::Key { key } => format!("key {} ({})", key.label, key.fingerprint),
             };
-            println!("{}  ({})", h.name, short(&r.id));
-            println!(
+            outln!("{}  ({})", h.name, short(&r.id));
+            outln!(
                 "  {:<9}{} {user}{}:{}",
-                "address", h.protocol, h.address, h.port
+                "address",
+                h.protocol,
+                h.address,
+                h.port
             );
-            println!("  {:<9}{auth}", "auth");
+            outln!("  {:<9}{auth}", "auth");
             if !h.folder.is_empty() {
-                println!("  {:<9}{}", "folder", h.folder);
+                outln!("  {:<9}{}", "folder", h.folder);
             }
             if !h.tags.is_empty() {
-                println!("  {:<9}{}", "tags", h.tags.join(", "));
+                outln!("  {:<9}{}", "tags", h.tags.join(", "));
             }
         }
         HostCmd::Remove { host } => {
             let r = find::<Host>(store, &host, |h| &h.name)?;
             store.delete::<Host>(r.id)?;
-            println!("removed {}", r.id);
+            outln!("removed {}", r.id);
         }
         HostCmd::SetPassword { host } => set_password(store, &host)?,
         HostCmd::ForgetPassword { host } => forget_password(store, &host)?,
@@ -473,7 +486,7 @@ fn set_password(store: &Store, host: &str) -> Result<()> {
         Auth::Key { key } => (SecretRef::new(), Some(format!("the key {}", key.label))),
     };
     if let Some(was) = was {
-        println!("{} used {was}; it now uses a saved password.", body.name);
+        outln!("{} used {was}; it now uses a saved password.", body.name);
     }
     KeyringStore::new()
         .set(secret, &password)
@@ -482,7 +495,7 @@ fn set_password(store: &Store, host: &str) -> Result<()> {
         secret: Some(secret),
     };
     store.update(&mut rec, body)?;
-    println!("Saved the password for {host}.");
+    outln!("Saved the password for {host}.");
     Ok(())
 }
 
@@ -494,7 +507,7 @@ fn forget_password(store: &Store, host: &str) -> Result<()> {
         _ => bail!("{host} does not use a password"),
     };
     let Some(secret) = secret else {
-        println!("No saved password for {host}.");
+        outln!("No saved password for {host}.");
         return Ok(());
     };
     KeyringStore::new()
@@ -502,7 +515,7 @@ fn forget_password(store: &Store, host: &str) -> Result<()> {
         .context("deleting the saved password")?;
     body.auth = Auth::Password { secret: None };
     store.update(&mut rec, body)?;
-    println!("Forgot the saved password for {host}.");
+    outln!("Forgot the saved password for {host}.");
     Ok(())
 }
 
@@ -532,32 +545,32 @@ fn snippets(store: &Store, cmd: SnippetCmd) -> Result<()> {
                 })
                 .collect();
             let rec = store.create(snippet)?;
-            println!("added {}", rec.id);
+            outln!("added {}", rec.id);
         }
         SnippetCmd::List { json } => {
             let list = store.list::<Snippet>()?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&list)?);
+                outln!("{}", serde_json::to_string_pretty(&list)?);
                 return Ok(());
             }
             for r in list {
                 let s = r.body.as_ref().expect("live record");
-                println!("{}  {:<20} {}", short(&r.id), s.name, s.body);
+                outln!("{}  {:<20} {}", short(&r.id), s.name, s.body);
             }
         }
         SnippetCmd::Show { snippet } => {
             let r = find::<Snippet>(store, &snippet, |s| &s.name)?;
-            println!("{}", serde_json::to_string_pretty(&r)?);
+            outln!("{}", serde_json::to_string_pretty(&r)?);
         }
         SnippetCmd::Remove { snippet } => {
             let r = find::<Snippet>(store, &snippet, |s| &s.name)?;
             store.delete::<Snippet>(r.id)?;
-            println!("removed {}", r.id);
+            outln!("removed {}", r.id);
         }
         SnippetCmd::Render { snippet, set } => {
             let r = find::<Snippet>(store, &snippet, |s| &s.name)?;
             let values = set.iter().map(|v| parse_kv(v)).collect::<Result<_>>()?;
-            println!("{}", r.body.expect("live record").render(&values)?);
+            outln!("{}", r.body.expect("live record").render(&values)?);
         }
     }
     Ok(())
