@@ -41,8 +41,8 @@ DEK (random 256-bit vault key, created once)
   "version": 1,
   "kdf": {
     "alg": "argon2id",
-    "m": 65536,
-    "t": 3,
+    "m": 19456,
+    "t": 2,
     "p": 1,
     "salt": "00112233445566778899aabbccddeeff"
   },
@@ -57,8 +57,8 @@ DEK (random 256-bit vault key, created once)
 |---|---|
 | `version` | Format version. `portal-crypto` refuses anything except `1`. |
 | `kdf.alg` | Always `argon2id` in v1. Any other value is refused. |
-| `kdf.m` | Argon2 memory in KiB. Default `65536` (64 MiB). |
-| `kdf.t` | Argon2 passes. Default `3`. |
+| `kdf.m` | Argon2 memory in KiB. Default `19456` (19 MiB). |
+| `kdf.t` | Argon2 passes. Default `2`. |
 | `kdf.p` | Argon2 lanes. Default `1`. |
 | `kdf.salt` | Hex, 16 random bytes, new for every wrap. |
 | `wrapped_dek.nonce` | Hex, 24 random bytes for XChaCha20-Poly1305. |
@@ -69,6 +69,12 @@ the ciphertext to this format, so a header from another format cannot be reused.
 
 Parameters live in the header, so a later release can raise the cost
 (`m`, `t`, `p`) and still open old vaults.
+
+The default is 19 MiB and 2 passes, the OWASP Argon2id baseline for devices with
+little memory. A vault can be opened on a phone and on a desktop, so the default
+must fit the weakest device. A higher cost on a phone would be slow or would
+fail, and a cost chosen per device would make vaults that not every device can
+open. A new vault can set a higher cost later; old vaults keep their own.
 
 ## 3. Sealed records
 
