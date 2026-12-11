@@ -33,6 +33,13 @@ reports it.
 - The transfer stops with an error when the server closes the file early.
 - **Ctrl+C** stops the copy at the next 64 KiB chunk. The job keeps the bytes it
   moved, is saved as `failed`, and `portal resume` continues from that byte.
+- **A resume is refused when a file changed.** The job records the size and the
+  modification time (Unix seconds) of the file it copies from when it is made.
+  Before a resume, `portal` compares them with the file on disk or on the server.
+  A download also checks that the local file still has exactly `done` bytes.
+  If anything differs, the job is not resumed: the error says what changed and
+  how to start the transfer again. The job stays `failed` in the queue, so the
+  old queue entry still shows up in `portal transfers`.
 
 ## The queue file
 
@@ -51,9 +58,9 @@ break a queued job. The name is kept only for display.
 - One file per command. No recursive folder copy.
 - One connection per job. `portal resume` reconnects for each job.
 - No pause key, no speed limit, no bandwidth control.
-- No check that the remote file changed since the job started. A remote file
-  that changed size will make the resumed bytes wrong. This is documented, not
-  detected.
+- A file that changes without its size or modification time changing (same
+  size, inside the same second) is not detected. A job saved before this check
+  exists has no stored modification time, so only the size is compared.
 - SFTP only. FTP and FTPS come later, behind the same command names. A host
   saved with another protocol fails at once with a message that says so; it
   never tries SFTP on the FTP port.
@@ -77,6 +84,11 @@ release build of `portal`. Passed:
 - failure paths: wrong password, missing remote file, a folder as the `put`
   source, and a remote folder without write permission each print one clear
   message, exit 1, and do not panic
+- a resume after a changed file is refused, and the files stay as they were:
+  the remote file grew, only the remote modification time changed, the local
+  part of a download was deleted, and the local file of an upload was appended
+  to. Each prints what changed, exits 1, and writes no bytes. A resume with no
+  change ends with the same `sha256sum` on both sides
 - `ls`, `get` and `put` on a host saved with `--protocol ftp` fail in about
   10 ms with a message about SFTP only
 
@@ -85,5 +97,4 @@ and load, job states, pending filter, clear finished, a broken queue file, size
 formatting and local file names.
 
 Still not covered: a connection that drops in the middle of a file (the server
-closing the file is handled), and a remote file that changes size between a
-stop and a resume.
+closing the file is handled).
