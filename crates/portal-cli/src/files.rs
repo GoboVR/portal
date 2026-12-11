@@ -166,6 +166,17 @@ pub fn list(store: &Store) -> Result<i32> {
     Ok(0)
 }
 
+/// Remove the finished jobs from the queue. Failed ones stay, so `resume` can
+/// still try them.
+pub fn clear(store: &Store) -> Result<i32> {
+    let mut queue = queue(store)?;
+    match queue.clear_finished()? {
+        0 => println!("no finished transfers to clear"),
+        n => println!("cleared {n} finished transfer(s)"),
+    }
+    Ok(0)
+}
+
 /// Continue every job that is not done, one host connection at a time.
 pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
     let mut queue = queue(store)?;
