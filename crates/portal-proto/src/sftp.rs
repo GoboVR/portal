@@ -94,13 +94,14 @@ impl Sftp {
     ///
     /// With `start > 0` the local file is appended to, so a stopped download
     /// continues where it stopped. With `start == 0` the local file is replaced.
-    /// `progress` gets the number of bytes done so far.
+    /// `progress` gets the number of bytes done so far; when it returns `false`
+    /// the copy stops with `SshError::Cancelled`.
     pub async fn download(
         &self,
         remote: &str,
         local: &Path,
         start: u64,
-        mut progress: impl FnMut(u64),
+        mut progress: impl FnMut(u64) -> bool,
     ) -> Result<u64> {
         let remote = self.resolve(remote);
         let mut src = self
@@ -128,7 +129,11 @@ impl Sftp {
             }
             out.write_all(&buf[..n]).await?;
             done += n as u64;
-            progress(done);
+            if !progress(done) {
+                out.flush().await?;
+                out.sync_all().await?;
+                return Err(SshError::Cancelled);
+            }
         }
         out.flush().await?;
         out.sync_all().await?;
@@ -139,13 +144,15 @@ impl Sftp {
     ///
     /// With `start == 0` the remote file is replaced, so a shorter local file
     /// leaves no old tail. With `start > 0` the remote file is overwritten from
-    /// that byte, so a stopped upload continues where it stopped.
+    /// that byte, so a stopped upload continues where it stopped. `progress`
+    /// gets the number of bytes done so far; when it returns `false` the copy
+    /// stops with `SshError::Cancelled`.
     pub async fn upload(
         &self,
         local: &Path,
         remote: &str,
         start: u64,
-        mut progress: impl FnMut(u64),
+        mut progress: impl FnMut(u64) -> bool,
     ) -> Result<u64> {
         let remote = self.resolve(remote);
         let mut src = tokio::fs::File::open(local).await?;
@@ -173,7 +180,11 @@ impl Sftp {
             }
             dst.write_all(&buf[..n]).await?;
             done += n as u64;
-            progress(done);
+            if !progress(done) {
+                dst.flush().await?;
+                dst.shutdown().await?;
+                return Err(SshError::Cancelled);
+            }
         }
         dst.flush().await?;
         dst.shutdown().await?;

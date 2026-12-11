@@ -8,6 +8,7 @@ use portal_proto::sftp::Sftp;
 use portal_proto::ssh::SshError;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -230,6 +231,17 @@ impl Queue {
 /// The job is left `Failed` with a message when the move stops early, so the
 /// caller can show it and `resume` can try again from `done`.
 pub async fn run(sftp: &Sftp, job: &mut Job, save: &mut dyn FnMut(&Job)) -> Result<u64> {
+    run_cancellable(sftp, job, save, &AtomicBool::new(false)).await
+}
+
+/// `run`, and stop cleanly when `cancel` becomes true (Ctrl+C). The job keeps
+/// the bytes it moved, ends `Failed`, and `resume` continues from there.
+pub async fn run_cancellable(
+    sftp: &Sftp,
+    job: &mut Job,
+    save: &mut dyn FnMut(&Job),
+    cancel: &AtomicBool,
+) -> Result<u64> {
     job.state = State::Running;
     job.error = None;
     save(job);
@@ -243,12 +255,14 @@ pub async fn run(sftp: &Sftp, job: &mut Job, save: &mut dyn FnMut(&Job)) -> Resu
     let result = {
         let job = &mut *job;
         let mut progress = |done: u64| {
+            // Keep `done` current even between saves: a stop saves the exact byte.
+            job.done = done;
             if done.saturating_sub(last_save) >= SAVE_EVERY {
                 last_save = done;
-                job.done = done;
                 job.updated_at = now_millis();
                 save(job);
             }
+            !cancel.load(Ordering::Relaxed)
         };
         match direction {
             Direction::Download => sftp.download(&remote, &local, start, &mut progress).await,
