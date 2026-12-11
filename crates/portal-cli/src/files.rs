@@ -2,15 +2,32 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use portal_config::Store;
-use portal_model::Host;
+use portal_model::{Host, Record};
 use portal_proto::sftp::Sftp;
 use portal_transfer::{Direction, Job, Queue, SAVE_EVERY};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use uuid::Uuid;
 
 /// The queue file lives next to the records, so it is private to the user.
 fn queue(store: &Store) -> Result<Queue> {
     Queue::open(store.root().join("transfers.json")).context("opening the transfer queue")
+}
+
+/// Files move over SFTP only. An FTP or FTPS host must fail at once with a
+/// message that says what to do, not try SSH on the FTP port.
+fn require_sftp(rec: &Record<Host>) -> Result<()> {
+    let host = rec.body.as_ref().expect("live record");
+    match host.protocol.0.as_str() {
+        "sftp" | "ssh" => Ok(()),
+        other => bail!(
+            "`{}` uses the {} protocol, but Portal moves files over SFTP only.\n\
+             Add an SFTP host for the same server: portal hosts add NAME ADDRESS --protocol sftp",
+            host.name,
+            other.to_uppercase()
+        ),
+    }
 }
 
 /// List a remote directory.
@@ -21,6 +38,7 @@ pub async fn ls(
     identity: Option<PathBuf>,
 ) -> Result<i32> {
     let mut rec = crate::find::<Host>(store, host, |h| &h.name)?;
+    require_sftp(&rec)?;
     let session = crate::ssh::connect(store, &mut rec, identity).await?;
     let sftp = session.open_sftp().await.context("opening SFTP")?;
     let dir = match path {
@@ -53,6 +71,7 @@ pub async fn get(
     identity: Option<PathBuf>,
 ) -> Result<i32> {
     let mut rec = crate::find::<Host>(store, host, |h| &h.name)?;
+    require_sftp(&rec)?;
     let host_id = rec.id;
     let host_name = rec
         .body
@@ -66,7 +85,7 @@ pub async fn get(
     let size = sftp
         .size(&remote)
         .await?
-        .ok_or_else(|| anyhow!("{remote} is not there"))?;
+        .ok_or_else(|| anyhow!("no file called {remote} on the server"))?;
     let local = match local {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(file_name(Path::new(&remote))),
@@ -106,6 +125,7 @@ pub async fn put(
         bail!("{} is not a regular file", local.display());
     }
     let mut rec = crate::find::<Host>(store, host, |h| &h.name)?;
+    require_sftp(&rec)?;
     let host_id = rec.id;
     let host_name = rec
         .body
@@ -198,6 +218,11 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
                 continue;
             }
         };
+        if let Err(e) = require_sftp(&rec) {
+            eprintln!("{e}");
+            failed += 1;
+            continue;
+        }
         let session = match crate::ssh::connect(store, &mut rec, identity.clone()).await {
             Ok(s) => s,
             Err(e) => {
@@ -229,10 +254,21 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
     Ok(if failed == 0 { 0 } else { 1 })
 }
 
-/// Run one job and copy its state into the queue as it goes.
+/// Run one job and copy its state into the queue as it goes. Ctrl+C stops the
+/// copy, keeps the bytes moved, and leaves the job `failed` so `resume` can
+/// continue it.
 async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
     let mut job = queue.get(id).cloned().expect("job is in the queue");
     let mut printed = job.done;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let waiter = {
+        let flag = Arc::clone(&cancel);
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                flag.store(true, Ordering::Relaxed);
+            }
+        })
+    };
     let outcome = {
         let mut save_job = |j: &Job| {
             if let Some(q) = queue.get_mut(j.id) {
@@ -247,8 +283,9 @@ async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
                 eprint!("\r  {} / {}", human(j.done), human(j.size));
             }
         };
-        portal_transfer::run(sftp, &mut job, &mut save_job).await
+        portal_transfer::run_cancellable(sftp, &mut job, &mut save_job, &cancel).await
     };
+    waiter.abort();
     match outcome {
         Ok(_) => {
             let _ = queue.save();
@@ -257,7 +294,15 @@ async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
         }
         Err(e) => {
             let _ = queue.save();
-            eprintln!("\r{e}");
+            if cancel.load(Ordering::Relaxed) {
+                eprintln!(
+                    "\rstopped at {} of {} bytes",
+                    human(job.done),
+                    human(job.size)
+                );
+            } else {
+                eprintln!("\r{e}");
+            }
             eprintln!("the job stays in the queue; continue it with `portal resume`");
             Ok(1)
         }
