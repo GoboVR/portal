@@ -31,6 +31,8 @@ reports it.
   truncation and starts at `done`.
 - A job that ends before `size` bytes is `failed` with the byte count, so `resume` can try again.
 - The transfer stops with an error when the server closes the file early.
+- **Ctrl+C** stops the copy at the next 64 KiB chunk. The job keeps the bytes it
+  moved, is saved as `failed`, and `portal resume` continues from that byte.
 
 ## The queue file
 
@@ -52,17 +54,36 @@ break a queued job. The name is kept only for display.
 - No check that the remote file changed since the job started. A remote file
   that changed size will make the resumed bytes wrong. This is documented, not
   detected.
-- SFTP only. FTP and FTPS come later, behind the same command names.
+- SFTP only. FTP and FTPS come later, behind the same command names. A host
+  saved with another protocol fails at once with a message that says so; it
+  never tries SFTP on the FTP port.
+- A command that fails before the transfer starts (a bad local path, a wrong
+  password, a missing remote file) prints the error and adds no job. A job is
+  made only when the transfer itself starts.
 
-## What was not tested
+## Tested against a real server (2026-12-11)
 
-No SSH or SFTP server was reachable from the cloud session where this was
-written, so **no transfer ran against a real server**. What is covered by tests:
+Everything below ran against a real OpenSSH 10.0p2 SFTP server (Debian 13,
+`sshd` on `127.0.0.1:2222`, test folder `/home/jarvis/tmp/portal-test`), with a
+release build of `portal`. Passed:
 
-- path resolving (`~`, relative, absolute, root home)
-- queue save and load, job states, pending filter, clear finished, a broken queue file
-- size formatting and local file names
+- `ls /`, `ls ~` and `ls ~/tmp/portal-test`: dirs first, then A to Z, with sizes
+- `get` and `put` of a 300 MiB file: `sha256sum` equal on both sides
+- a fresh `put` of 1000 bytes over a 300 MiB remote file leaves exactly 1000 bytes
+- Ctrl+C in the middle of a `put` and of a `get`, twice each at different
+  points: the job is `failed` with `done > 0`, and `resume` ends with the same
+  `sha256sum` as the local file
+- `transfers clear` removes the done jobs and prints the count; a failed job stays
+- failure paths: wrong password, missing remote file, a folder as the `put`
+  source, and a remote folder without write permission each print one clear
+  message, exit 1, and do not panic
+- `ls`, `get` and `put` on a host saved with `--protocol ftp` fail in about
+  10 ms with a message about SFTP only
 
-Not covered: the SFTP calls themselves, resume against a real server, a
-dropped connection in the middle of a file, and a fresh upload that replaces a
-longer remote file.
+Unit tests cover path resolving (`~`, relative, absolute, root home), queue save
+and load, job states, pending filter, clear finished, a broken queue file, size
+formatting and local file names.
+
+Still not covered: a connection that drops in the middle of a file (the server
+closing the file is handled), and a remote file that changes size between a
+stop and a resume.
