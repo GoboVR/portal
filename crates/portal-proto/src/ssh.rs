@@ -41,6 +41,8 @@ pub enum SshError {
     Ssh(#[from] russh::Error),
     #[error("SSH key error: {0}")]
     Keys(#[from] russh::keys::Error),
+    #[error("SFTP error: {0}")]
+    Sftp(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -393,6 +395,13 @@ impl SshSession {
             }
         }
         Ok(exit)
+    }
+
+    /// Open the `sftp` subsystem on a new channel of this connection.
+    pub async fn open_sftp(&self) -> Result<crate::sftp::Sftp> {
+        let channel = self.handle.channel_open_session().await?;
+        channel.request_subsystem(true, "sftp").await?;
+        crate::sftp::Sftp::new(channel.into_stream()).await
     }
 
     pub async fn close(self) -> Result<()> {
