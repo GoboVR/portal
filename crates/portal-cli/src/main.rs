@@ -8,6 +8,7 @@ use portal_model::{
     Auth, Host, KnownHost, Protocol, Record, RecordBody, SecretRef, Snippet, SnippetVar,
 };
 
+mod files;
 mod ssh;
 use std::collections::BTreeMap;
 
@@ -38,6 +39,43 @@ enum Cmd {
     KnownHosts(KnownCmd),
     /// Show where Portal keeps its data
     Where,
+    /// List a directory on a host over SFTP
+    Ls {
+        host: String,
+        /// Remote path (default: the login directory)
+        path: Option<String>,
+        /// Private key file to try first
+        #[arg(short = 'i', long)]
+        identity: Option<std::path::PathBuf>,
+    },
+    /// Download a file from a host
+    Get {
+        host: String,
+        remote: String,
+        /// Local file name (default: the remote file name)
+        local: Option<String>,
+        /// Private key file to try first
+        #[arg(short = 'i', long)]
+        identity: Option<std::path::PathBuf>,
+    },
+    /// Upload a file to a host
+    Put {
+        host: String,
+        local: String,
+        /// Remote path (default: the same name in the login directory)
+        remote: Option<String>,
+        /// Private key file to try first
+        #[arg(short = 'i', long)]
+        identity: Option<std::path::PathBuf>,
+    },
+    /// Show the transfer queue
+    Transfers,
+    /// Continue every queued transfer that is not done
+    Resume {
+        /// Private key file to try first
+        #[arg(short = 'i', long)]
+        identity: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -141,13 +179,55 @@ fn main() -> Result<()> {
         Cmd::Hosts(c) => hosts(&store, c)?,
         Cmd::Snippets(c) => snippets(&store, c)?,
         Cmd::Ssh { host, identity } => {
-            let code =
-                tokio::runtime::Runtime::new()?.block_on(ssh::run(&store, &host, identity))?;
-            std::process::exit(code);
+            std::process::exit(block_on(ssh::run(&store, &host, identity))?);
+        }
+        Cmd::Ls {
+            host,
+            path,
+            identity,
+        } => std::process::exit(block_on(files::ls(
+            &store,
+            &host,
+            path.as_deref(),
+            identity,
+        ))?),
+        Cmd::Get {
+            host,
+            remote,
+            local,
+            identity,
+        } => std::process::exit(block_on(files::get(
+            &store,
+            &host,
+            &remote,
+            local.as_deref(),
+            identity,
+        ))?),
+        Cmd::Put {
+            host,
+            local,
+            remote,
+            identity,
+        } => std::process::exit(block_on(files::put(
+            &store,
+            &host,
+            &local,
+            remote.as_deref(),
+            identity,
+        ))?),
+        Cmd::Transfers => std::process::exit(files::list(&store)?),
+        Cmd::Resume { identity } => {
+            std::process::exit(block_on(files::resume(&store, identity))?);
         }
         Cmd::KnownHosts(c) => known_hosts(&store, c)?,
     }
     Ok(())
+}
+
+/// Run one async command on a new runtime. The process exits right after, so
+/// one runtime per command is enough.
+fn block_on(fut: impl std::future::Future<Output = Result<i32>>) -> Result<i32> {
+    tokio::runtime::Runtime::new()?.block_on(fut)
 }
 
 fn parse_kv(s: &str) -> Result<(String, String)> {
@@ -158,7 +238,7 @@ fn parse_kv(s: &str) -> Result<(String, String)> {
 }
 
 /// Short id for display: the last 8 hex digits. (v7 ids start with a timestamp, so their prefixes collide.)
-fn short(id: &uuid::Uuid) -> String {
+pub(crate) fn short(id: &uuid::Uuid) -> String {
     let s = id.simple().to_string();
     s[s.len() - 8..].to_string()
 }
