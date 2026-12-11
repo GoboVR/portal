@@ -102,12 +102,9 @@ fn offer_to_save(
     let Some(password) = typed else {
         return Ok(());
     };
-    if !matches!(host.auth, Auth::Password { .. }) {
-        return Ok(());
-    }
     let previous = match &host.auth {
         Auth::Password { secret } => *secret,
-        _ => None,
+        _ => return Ok(()),
     };
     let question = if saved_used {
         "The saved password was rejected. Save the new one? [y/N]: "
