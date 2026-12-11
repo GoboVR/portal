@@ -181,6 +181,18 @@ impl Queue {
         }
     }
 
+    /// Remove the jobs that are done, and save. Failed jobs stay, so
+    /// `resume` can still try them. Returns how many jobs were removed.
+    pub fn clear_finished(&mut self) -> Result<usize> {
+        let before = self.jobs.len();
+        self.jobs.retain(|j| j.state != State::Done);
+        let removed = before - self.jobs.len();
+        if removed > 0 {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     pub fn set_state(&mut self, id: Uuid, state: State, error: Option<String>) {
         if let Some(job) = self.get_mut(id) {
             job.state = state;
@@ -332,6 +344,26 @@ mod tests {
         q.set_state(id2, State::Failed, Some("boom".into()));
         assert_eq!(q.pending(), vec![id2]);
         assert_eq!(q.get(id2).unwrap().error.as_deref(), Some("boom"));
+    }
+
+    #[test]
+    fn clear_removes_only_the_finished_jobs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.json");
+        let mut q = Queue::open(&path).unwrap();
+        let done = q.add(job()).unwrap();
+        let failed = q.add(job()).unwrap();
+        let pending = q.add(job()).unwrap();
+        q.set_state(done, State::Done, None);
+        q.set_state(failed, State::Failed, Some("boom".into()));
+
+        assert_eq!(q.clear_finished().unwrap(), 1);
+        assert!(q.get(done).is_none());
+        assert!(q.get(failed).is_some());
+        assert!(q.get(pending).is_some());
+        // Nothing left to clear, and the file still loads.
+        assert_eq!(q.clear_finished().unwrap(), 0);
+        assert_eq!(Queue::open(&path).unwrap().jobs().len(), 2);
     }
 
     #[test]
