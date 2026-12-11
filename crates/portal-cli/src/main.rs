@@ -260,11 +260,7 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
                 if !matches!(auth, AuthArg::Password) {
                     bail!("--save-password needs --auth password");
                 }
-                let password = rpassword::prompt_password(format!("Password for {name}: "))
-                    .context("reading the password")?;
-                if password.is_empty() {
-                    bail!("no password entered");
-                }
+                let password = read_password(&name)?;
                 let secret = SecretRef::new();
                 KeyringStore::new()
                     .set(secret, &password)
@@ -361,30 +357,30 @@ fn hosts(store: &Store, cmd: HostCmd) -> Result<()> {
     Ok(())
 }
 
-/// Ask for a password and save it, replacing any saved one.
-fn set_password(store: &Store, host: &str) -> Result<()> {
-    let mut rec = find::<Host>(store, host, |h| &h.name)?;
-    let mut body = rec.body.clone().expect("live record");
-    let password = rpassword::prompt_password(format!("Password for {}: ", body.name))
+/// Ask for a password without echo. An empty answer is an error.
+fn read_password(name: &str) -> Result<zeroize::Zeroizing<String>> {
+    let password = rpassword::prompt_password(format!("Password for {name}: "))
         .context("reading the password")?;
     if password.is_empty() {
         bail!("no password entered");
     }
-    let secrets = KeyringStore::new();
-    let previous = match &body.auth {
-        Auth::Password { secret } => *secret,
-        other => {
-            let was = match other {
-                Auth::Agent => "the SSH agent".to_string(),
-                Auth::Key { key } => format!("the key {}", key.label),
-                Auth::Password { .. } => unreachable!(),
-            };
-            println!("{} used {was}; it now uses a saved password.", body.name);
-            None
-        }
+    Ok(zeroize::Zeroizing::new(password))
+}
+
+/// Ask for a password and save it, replacing any saved one.
+fn set_password(store: &Store, host: &str) -> Result<()> {
+    let mut rec = find::<Host>(store, host, |h| &h.name)?;
+    let mut body = rec.body.clone().expect("live record");
+    let password = read_password(&body.name)?;
+    let (secret, was) = match body.auth {
+        Auth::Password { secret } => (secret.unwrap_or_else(SecretRef::new), None),
+        Auth::Agent => (SecretRef::new(), Some("the SSH agent".to_string())),
+        Auth::Key { key } => (SecretRef::new(), Some(format!("the key {}", key.label))),
     };
-    let secret = previous.unwrap_or_default();
-    secrets
+    if let Some(was) = was {
+        println!("{} used {was}; it now uses a saved password.", body.name);
+    }
+    KeyringStore::new()
         .set(secret, &password)
         .context("saving the password in the system secret store")?;
     body.auth = Auth::Password {
