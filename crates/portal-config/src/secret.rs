@@ -59,13 +59,6 @@ impl KeyringStore {
         }
     }
 
-    /// For tests and for a separate profile; normally use [`KeyringStore::new`].
-    pub fn with_service(service: impl Into<String>) -> Self {
-        Self {
-            service: service.into(),
-        }
-    }
-
     fn entry(&self, secret: SecretRef) -> Result<keyring::Entry> {
         keyring::Entry::new(&self.service, &account_name(secret)).map_err(|e| {
             if matches!(e, keyring::Error::NoDefaultStore) {

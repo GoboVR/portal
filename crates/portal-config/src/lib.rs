@@ -10,8 +10,6 @@
 
 pub mod secret;
 
-pub use secret::{KeyringStore, SecretError, SecretStore};
-
 use portal_model::{DeviceId, Kind, Record, RecordBody};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
