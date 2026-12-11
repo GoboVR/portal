@@ -160,6 +160,19 @@ impl<T: RecordBody> Record<T> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SecretRef(pub Uuid);
 
+impl SecretRef {
+    /// A new reference for a secret that is about to be saved.
+    pub fn new() -> Self {
+        Self(Uuid::now_v7())
+    }
+}
+
+impl Default for SecretRef {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Points at a private key kept only on this device. The public part is safe to sync.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyRef {
