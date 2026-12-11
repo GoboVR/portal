@@ -5,10 +5,11 @@ use anyhow::{Context, Result, anyhow, bail};
 use portal_config::Store;
 use portal_model::{Host, Record};
 use portal_proto::sftp::Sftp;
-use portal_transfer::{Direction, Job, Queue, SAVE_EVERY};
+use portal_transfer::{Direction, FileState, Job, Queue, SAVE_EVERY, State};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::UNIX_EPOCH;
 use uuid::Uuid;
 
 /// The queue file lives next to the records, so it is private to the user.
@@ -83,8 +84,8 @@ pub async fn get(
     let sftp = session.open_sftp().await.context("opening SFTP")?;
 
     let remote = sftp.resolve(remote);
-    let size = sftp
-        .size(&remote)
+    let (size, mtime) = sftp
+        .stat(&remote)
         .await?
         .ok_or_else(|| anyhow!("no file called {remote} on the server"))?;
     let local = match local {
@@ -92,14 +93,16 @@ pub async fn get(
         None => PathBuf::from(file_name(Path::new(&remote))),
     };
     let mut queue = queue(store)?;
-    let id = queue.add(Job::new(
+    let mut job = Job::new(
         host_id,
         host_name,
         Direction::Download,
         local.clone(),
         remote.clone(),
         size,
-    ))?;
+    );
+    job.source_mtime = mtime;
+    let id = queue.add(job)?;
     outln!(
         "downloading {remote} -> {} ({})",
         local.display(),
@@ -141,15 +144,22 @@ pub async fn put(
         None => sftp.resolve(file_name(&local)),
     };
     let size = meta.len();
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
     let mut queue = queue(store)?;
-    let id = queue.add(Job::new(
+    let mut job = Job::new(
         host_id,
         host_name,
         Direction::Upload,
         local.clone(),
         remote.clone(),
         size,
-    ))?;
+    );
+    job.source_mtime = mtime;
+    let id = queue.add(job)?;
     outln!(
         "uploading {} -> {remote} ({})",
         local.display(),
@@ -240,6 +250,15 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
                 continue;
             }
         };
+        if let Err(e) = check_can_resume(&sftp, &job).await {
+            eprintln!("{}: {e}", job.host);
+            queue.set_state(id, State::Failed, Some(e.to_string()));
+            let _ = queue.save();
+            failed += 1;
+            sftp.close().await.ok();
+            session.close().await.ok();
+            continue;
+        }
         outln!(
             "resuming {} {} at {}",
             job.direction.as_str(),
@@ -253,6 +272,41 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
         session.close().await.ok();
     }
     Ok(if failed == 0 { 0 } else { 1 })
+}
+
+/// Refuse to continue a stopped job when the file it copies is not the one the
+/// job started with. A resume writes from `done` on, so a changed file would
+/// join new bytes onto old ones and leave a broken copy.
+async fn check_can_resume(sftp: &Sftp, job: &Job) -> Result<()> {
+    if job.done == 0 {
+        return Ok(());
+    }
+    match job.direction {
+        Direction::Upload => match FileState::of(&job.local)? {
+            Some(now) => job.check_source(now)?,
+            None => bail!(
+                "{} is gone, so the upload cannot go on.\n\
+                 Start it again with `portal put {} {}`.",
+                job.local.display(),
+                job.host,
+                job.local.display()
+            ),
+        },
+        Direction::Download => {
+            let Some((len, mtime)) = sftp.stat(&job.remote).await? else {
+                bail!(
+                    "no file called {} on the server, so the download cannot go on.\n\
+                     Start it again with `portal get {} {}`.",
+                    job.remote,
+                    job.host,
+                    job.remote
+                );
+            };
+            job.check_source(FileState { len, mtime })?;
+            job.check_download_target(FileState::of(Path::new(&job.local))?.map(|s| s.len))?;
+        }
+    }
+    Ok(())
 }
 
 /// Run one job and copy its state into the queue as it goes. Ctrl+C stops the

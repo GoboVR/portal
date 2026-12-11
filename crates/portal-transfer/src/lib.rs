@@ -23,6 +23,8 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("transfer failed: {0}")]
     Ssh(#[from] SshError),
+    #[error("{0}")]
+    ResumeRefused(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -83,6 +85,10 @@ pub struct Job {
     pub local: PathBuf,
     pub remote: String,
     pub size: u64,
+    /// Modification time of the source file when the job was made, in Unix
+    /// seconds. Used to refuse a resume when the file changed.
+    #[serde(default)]
+    pub source_mtime: Option<u64>,
     /// Bytes moved so far. This is the resume point.
     pub done: u64,
     pub state: State,
@@ -107,6 +113,7 @@ impl Job {
             local: local.into(),
             remote: remote.into(),
             size,
+            source_mtime: None,
             done: 0,
             state: State::Pending,
             error: None,
@@ -117,6 +124,107 @@ impl Job {
     /// True while the job still needs work.
     pub fn is_pending(&self) -> bool {
         matches!(self.state, State::Pending | State::Running | State::Failed)
+    }
+
+    /// The source file's state when the job was made.
+    pub fn source_state(&self) -> FileState {
+        FileState {
+            len: self.size,
+            mtime: self.source_mtime,
+        }
+    }
+
+    /// The file the job copies from, for messages.
+    pub fn source_name(&self) -> String {
+        match self.direction {
+            Direction::Download => self.remote.clone(),
+            Direction::Upload => self.local.display().to_string(),
+        }
+    }
+
+    /// How to start this transfer again, for messages.
+    fn restart(&self) -> String {
+        match self.direction {
+            Direction::Download => format!("portal get {} {}", self.host, self.remote),
+            Direction::Upload => format!("portal put {} {}", self.host, self.local.display()),
+        }
+    }
+
+    /// Refuse a resume when the source file is not the one the job started with.
+    ///
+    /// A resume writes from `done` on, so the bytes before it must be the ones
+    /// the job saw. A job that starts at 0 replaces the file and is not checked.
+    pub fn check_source(&self, now: FileState) -> Result<()> {
+        if self.done == 0 {
+            return Ok(());
+        }
+        let was = self.source_state();
+        let mut changes = Vec::new();
+        if was.len != now.len {
+            changes.push(format!("size {} then, {} now", was.len, now.len));
+        }
+        if let (Some(was), Some(now)) = (was.mtime, now.mtime)
+            && was != now
+        {
+            changes.push(format!("modified time {was} then, {now} now"));
+        }
+        if changes.is_empty() {
+            return Ok(());
+        }
+        Err(Error::ResumeRefused(format!(
+            "{} changed since the transfer stopped ({}), so the rest would be wrong.\n\
+             The job is not resumed. Start it again with `{}`.",
+            self.source_name(),
+            changes.join(", "),
+            self.restart()
+        )))
+    }
+
+    /// Refuse a download resume when the local file is not the bytes the job
+    /// has already moved.
+    pub fn check_download_target(&self, len: Option<u64>) -> Result<()> {
+        if self.done == 0 {
+            return Ok(());
+        }
+        if len == Some(self.done) {
+            return Ok(());
+        }
+        let what = match len {
+            Some(n) => format!("has {n} bytes, but the job stopped at {}", self.done),
+            None => format!("is gone, but the job stopped at {} bytes", self.done),
+        };
+        Err(Error::ResumeRefused(format!(
+            "{} {what}, so the rest would go in the wrong place.\n\
+             The job is not resumed. Start it again with `{}`.",
+            self.local.display(),
+            self.restart()
+        )))
+    }
+}
+
+/// Size and modification time of the file a job copies from, or writes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileState {
+    pub len: u64,
+    /// Modification time in Unix seconds, when it is known.
+    pub mtime: Option<u64>,
+}
+
+impl FileState {
+    /// Read a local file's state. `Ok(None)` when the file is not there.
+    pub fn of(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Some(Self {
+                len: meta.len(),
+                mtime: meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs()),
+            })),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 }
 
@@ -386,5 +494,133 @@ mod tests {
         let path = dir.path().join("transfers.json");
         std::fs::write(&path, b"{not json").unwrap();
         assert!(Queue::open(&path).is_err());
+    }
+
+    fn stopped(done: u64) -> Job {
+        let mut j = job();
+        j.done = done;
+        j.source_mtime = Some(1_700_000_000);
+        j.state = State::Failed;
+        j
+    }
+
+    #[test]
+    fn an_unchanged_source_is_resumed() {
+        let j = stopped(400);
+        assert!(
+            j.check_source(FileState {
+                len: 1024,
+                mtime: Some(1_700_000_000),
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn a_source_that_changed_size_is_not_resumed() {
+        let j = stopped(400);
+        let e = j
+            .check_source(FileState {
+                len: 2048,
+                mtime: Some(1_700_000_000),
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("changed since the transfer stopped"), "{e}");
+        assert!(e.contains("size 1024 then, 2048 now"), "{e}");
+        assert!(e.contains("portal get pi ~/notes.txt"), "{e}");
+    }
+
+    #[test]
+    fn a_source_with_the_same_size_but_a_new_time_is_not_resumed() {
+        let j = stopped(400);
+        assert!(
+            j.check_source(FileState {
+                len: 1024,
+                mtime: Some(1_700_000_001),
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_unknown_time_compares_the_size_only() {
+        let mut j = stopped(400);
+        j.source_mtime = None;
+        assert!(
+            j.check_source(FileState {
+                len: 1024,
+                mtime: None
+            })
+            .is_ok()
+        );
+        assert!(
+            j.check_source(FileState {
+                len: 1024,
+                mtime: Some(5)
+            })
+            .is_ok()
+        );
+        // Two known times must match.
+        let j = stopped(400);
+        assert!(
+            j.check_source(FileState {
+                len: 1024,
+                mtime: Some(5)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_fresh_job_is_not_checked() {
+        // A job at 0 replaces the file, so a changed file is no problem.
+        let j = job();
+        assert_eq!(j.done, 0);
+        assert!(
+            j.check_source(FileState {
+                len: 9,
+                mtime: Some(1)
+            })
+            .is_ok()
+        );
+        assert!(j.check_download_target(None).is_ok());
+    }
+
+    #[test]
+    fn a_download_with_a_short_local_file_is_not_resumed() {
+        let j = stopped(400);
+        assert!(j.check_download_target(Some(400)).is_ok());
+        let e = j.check_download_target(Some(300)).unwrap_err().to_string();
+        assert!(
+            e.contains("has 300 bytes, but the job stopped at 400"),
+            "{e}"
+        );
+        let e = j.check_download_target(None).unwrap_err().to_string();
+        assert!(e.contains("is gone"), "{e}");
+    }
+
+    #[test]
+    fn an_upload_names_its_local_file_as_the_source() {
+        let mut j = job();
+        j.direction = Direction::Upload;
+        assert_eq!(j.source_name(), "/home/gobo/notes.txt");
+        j.done = 400;
+        let e = j
+            .check_source(FileState {
+                len: 2048,
+                mtime: None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("portal put pi /home/gobo/notes.txt"), "{e}");
+    }
+
+    #[test]
+    fn a_queue_file_from_before_the_check_still_loads() {
+        let mut value = serde_json::to_value(job()).unwrap();
+        value.as_object_mut().unwrap().remove("source_mtime");
+        let j: Job = serde_json::from_value(value).unwrap();
+        assert_eq!(j.source_mtime, None);
     }
 }

@@ -81,11 +81,12 @@ impl Sftp {
         Ok(out)
     }
 
-    /// File size in bytes, or `None` when the path does not exist.
-    pub async fn size(&self, path: &str) -> Result<Option<u64>> {
+    /// Size in bytes and modification time in Unix seconds of one remote file,
+    /// or `None` when the path does not exist.
+    pub async fn stat(&self, path: &str) -> Result<Option<(u64, Option<u64>)>> {
         let path = self.resolve(path);
         match self.session.metadata(&path).await {
-            Ok(attrs) => Ok(Some(attrs.size.unwrap_or(0))),
+            Ok(attrs) => Ok(Some((attrs.size.unwrap_or(0), attrs.mtime.map(u64::from)))),
             Err(_) => Ok(None),
         }
     }
