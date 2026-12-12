@@ -60,6 +60,35 @@ that a resume refused and that you do not want to start again. The id is the
 short id in the first column of `portal transfers`, or the full id. A drop prints
 what it removed, so you can see you picked the right job.
 
+## Two processes at once
+
+Two `portal` processes can write `transfers.json`: a copy saves its progress, and
+`portal transfers drop` removes a job. A lock file next to the queue,
+`transfers.json.lock`, keeps their writes apart.
+
+- Every write takes the lock, reads the file again, and puts only its own jobs
+  into it. The lock is held for the few milliseconds a write needs, not for a
+  whole transfer, so a drop still works while a copy runs.
+- A job the other process removed stays removed. The copy stops at its next
+  progress save (every 4 MiB) and says that the job was removed.
+- A job the other process added is kept, and a job this process did not change
+  keeps the copy in the file.
+- **When the lock is held**, the write waits up to 5 seconds. The write goes
+  ahead as soon as the other process lets go. If the lock is still held after
+  5 seconds, the command stops with exit 1 and a message that names the other
+  process id, for example:
+
+  ```
+  the transfer queue is in use by another `portal` process (pid 4711); nothing was changed - try again
+  ```
+
+  Nothing is changed in that case. Run the command again.
+- The lock is an operating-system lock, so it goes away when its process ends,
+  even after a crash. A leftover `transfers.json.lock` file is normal and does
+  not block anything.
+- A progress save that cannot get the lock in time does not stop the copy. The
+  queue then has the older byte count, so a resume copies a few more MiB.
+
 ## Limits, on purpose
 
 - One file per command. No recursive folder copy.
@@ -107,3 +136,20 @@ formatting and local file names.
 
 Still not covered: a connection that drops in the middle of a file (the server
 closing the file is handled).
+
+## Tested against a real server (2026-12-12): the queue lock
+
+Run against the same OpenSSH SFTP server on `127.0.0.1:2222`, with a release
+build of `portal` and a 1 GiB file. Passed:
+
+- `transfers drop SHORT-ID` during a running download: the job is removed, the
+  copy stops at its next save with exit 1 and a message that says the job was
+  removed (295.4 MiB moved when dropped, stopped at 299.5 MiB), and the queue
+  is empty after it
+- a second process holds the lock: `transfers drop` waits 5018 ms, exits 1 with
+  the message that names the holder pid, and the job is unchanged; the same drop
+  removes the job once the lock is let go
+- the lock is held for 7 s during a 1 GiB download: the copy goes on and ends
+  with the same `sha256sum` on both sides, and the job is `done`
+- `get` while the lock is held from the start: exit 1 with the same message and
+  no job in the queue, so a transfer that cannot record itself does not start

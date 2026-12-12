@@ -1954,6 +1954,7 @@ name = "portal-transfer"
 version = "0.0.1"
 dependencies = [
  "portal-proto",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

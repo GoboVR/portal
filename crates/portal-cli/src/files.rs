@@ -365,15 +365,19 @@ async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
             }
         })
     };
+    // Set when another process removed the job, for example `transfers drop`:
+    // the copy then stops, because there is no job left to save.
+    let mut removed = false;
+    let stop = Arc::clone(&cancel);
     let outcome = {
         let mut save_job = |j: &Job| {
-            if let Some(q) = queue.get_mut(j.id) {
-                q.done = j.done;
-                q.state = j.state;
-                q.error = j.error.clone();
-                q.updated_at = j.updated_at;
-            }
+            queue.apply(j);
+            // A busy queue only costs saved progress, never the copy itself.
             let _ = queue.save();
+            if queue.get(j.id).is_none() {
+                removed = true;
+                stop.store(true, Ordering::Relaxed);
+            }
             if j.done.saturating_sub(printed) >= SAVE_EVERY {
                 printed = j.done;
                 // Progress is a nicety: a closed stderr must not stop the copy.
@@ -384,6 +388,14 @@ async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
         portal_transfer::run_cancellable(sftp, &mut job, &mut save_job, &cancel).await
     };
     waiter.abort();
+    if removed {
+        errln!(
+            "\rthe job was removed by another `portal` process; the copy stopped at {} of {}",
+            human(job.done),
+            human(job.size)
+        );
+        return Ok(1);
+    }
     match outcome {
         Ok(_) => {
             let _ = queue.save();
