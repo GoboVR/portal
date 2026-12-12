@@ -3,10 +3,17 @@
 //! The queue is one JSON file in the Portal data directory. Every job remembers
 //! how many bytes it moved, so a stopped transfer continues where it stopped
 //! and a crash loses at most the last few megabytes.
+//!
+//! Two processes may write the queue at once, for example `transfers drop`
+//! during a copy. Every write takes a short lock and keeps the jobs other
+//! processes changed; see [`lock`].
+
+pub mod lock;
 
 use portal_proto::sftp::Sftp;
 use portal_proto::ssh::SshError;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +30,10 @@ pub enum Error {
     Json(#[from] serde_json::Error),
     #[error("transfer failed: {0}")]
     Ssh(#[from] SshError),
+    #[error(
+        "the transfer queue is in use by another `portal` process{by}; nothing was changed - try again"
+    )]
+    QueueBusy { by: String },
     #[error("{0}")]
     ResumeRefused(String),
 }
@@ -233,18 +244,32 @@ impl FileState {
 pub struct Queue {
     path: PathBuf,
     jobs: Vec<Job>,
+    /// Jobs changed in memory since the last write.
+    dirty: HashSet<Uuid>,
+    /// Jobs added in memory that the file does not have yet.
+    added: HashSet<Uuid>,
+}
+
+/// Read the jobs in a queue file. A missing file is an empty queue.
+fn read_jobs(path: &Path) -> Result<Vec<Job>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl Queue {
     /// Open the queue at `path`. A missing file is an empty queue.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
-        let jobs = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e.into()),
-        };
-        Ok(Self { path, jobs })
+        let jobs = read_jobs(&path)?;
+        Ok(Self {
+            path,
+            jobs,
+            dirty: HashSet::new(),
+            added: HashSet::new(),
+        })
     }
 
     pub fn path(&self) -> &Path {
@@ -262,6 +287,7 @@ impl Queue {
     pub fn add(&mut self, job: Job) -> Result<Uuid> {
         let id = job.id;
         self.jobs.push(job);
+        self.added.insert(id);
         self.save()?;
         Ok(id)
     }
@@ -271,6 +297,7 @@ impl Queue {
     }
 
     pub fn get_mut(&mut self, id: Uuid) -> Option<&mut Job> {
+        self.dirty.insert(id);
         self.jobs.iter_mut().find(|j| j.id == id)
     }
 
@@ -290,27 +317,35 @@ impl Queue {
         }
     }
 
+    /// Copy the state of a job a transfer owns back into the queue.
+    pub fn apply(&mut self, job: &Job) {
+        if let Some(q) = self.get_mut(job.id) {
+            q.done = job.done;
+            q.state = job.state;
+            q.error = job.error.clone();
+            q.updated_at = job.updated_at;
+        }
+    }
+
     /// Remove the jobs that are done, and save. Failed jobs stay, so
     /// `resume` can still try them. Returns how many jobs were removed.
     pub fn clear_finished(&mut self) -> Result<usize> {
-        let before = self.jobs.len();
-        self.jobs.retain(|j| j.state != State::Done);
-        let removed = before - self.jobs.len();
-        if removed > 0 {
-            self.save()?;
-        }
-        Ok(removed)
+        self.edit(|jobs| {
+            let before = jobs.len();
+            jobs.retain(|j| j.state != State::Done);
+            let removed = before - jobs.len();
+            (removed, removed > 0)
+        })
     }
 
     /// Remove one job, and save. `Ok(false)` when the queue has no such job.
     pub fn remove(&mut self, id: Uuid) -> Result<bool> {
-        let before = self.jobs.len();
-        self.jobs.retain(|j| j.id != id);
-        let removed = before != self.jobs.len();
-        if removed {
-            self.save()?;
-        }
-        Ok(removed)
+        self.edit(|jobs| {
+            let before = jobs.len();
+            jobs.retain(|j| j.id != id);
+            let removed = before != jobs.len();
+            (removed, removed)
+        })
     }
 
     pub fn set_state(&mut self, id: Uuid, state: State, error: Option<String>) {
@@ -322,27 +357,80 @@ impl Queue {
     }
 
     /// Write the queue. A crash never leaves half a file.
-    pub fn save(&self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir)?;
-        }
-        let tmp = self
-            .path
-            .with_extension(format!("tmp-{}", std::process::id()));
-        let bytes = serde_json::to_vec_pretty(&self.jobs)?;
-        let res = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut f = std::fs::File::create(&tmp)?;
-            f.write_all(&bytes)?;
-            f.sync_all()?;
-            std::fs::rename(&tmp, &self.path)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res?;
-        Ok(())
+    ///
+    /// Another process may write the queue too, so this takes the lock, reads
+    /// the file again, and puts only this process's changes into it.
+    pub fn save(&mut self) -> Result<()> {
+        let changed = !self.dirty.is_empty() || !self.added.is_empty();
+        self.edit(|_| ((), changed))
     }
+
+    /// Take the lock, apply this process's changes to the file's copy of the
+    /// queue, run `edit` on that copy, and write it back when `edit` says it
+    /// changed something.
+    ///
+    /// A job this process did not change keeps the file's copy. A job another
+    /// process removed stays removed, and is dropped from memory too.
+    fn edit<T>(&mut self, edit: impl FnOnce(&mut Vec<Job>) -> (T, bool)) -> Result<T> {
+        let _lock = match lock::Lock::acquire(&self.path, lock::WAIT) {
+            Ok(l) => l,
+            Err(lock::Error::Held(by)) => return Err(Error::QueueBusy { by }),
+            Err(lock::Error::Io(e)) => return Err(e.into()),
+        };
+        let mut jobs = self.merge(read_jobs(&self.path)?);
+        let (result, changed) = edit(&mut jobs);
+        if changed {
+            write_file(&self.path, &jobs)?;
+        }
+        self.jobs = jobs;
+        self.dirty.clear();
+        self.added.clear();
+        Ok(result)
+    }
+
+    /// Put this process's changes into `disk`, the copy from the file.
+    fn merge(&self, disk: Vec<Job>) -> Vec<Job> {
+        let mut jobs = Vec::with_capacity(disk.len() + self.added.len());
+        for job in disk {
+            match self.jobs.iter().find(|j| j.id == job.id) {
+                // A job we changed wins; one we did not change stays as it is.
+                Some(ours) if self.dirty.contains(&job.id) => jobs.push(ours.clone()),
+                // Another process may have added it, or changed it: keep its copy.
+                Some(_) | None => jobs.push(job),
+            }
+        }
+        // A job we still have but the file lost was removed by another process.
+        // It is not in `added`, so the loops above leave it out.
+        for job in &self.jobs {
+            if self.added.contains(&job.id) {
+                jobs.push(job.clone());
+            }
+        }
+        jobs
+    }
+}
+
+/// Write the jobs to a temp file and rename it over the queue, so a crash never
+/// leaves half a file. The temp name has the process id, so two processes never
+/// share it.
+fn write_file(path: &Path, jobs: &[Job]) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    let bytes = serde_json::to_vec_pretty(jobs)?;
+    let res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res?;
+    Ok(())
 }
 
 /// Move one job, and save progress while it runs.
@@ -514,8 +602,68 @@ mod tests {
         let reopened = Queue::open(&path).unwrap();
         assert_eq!(reopened.jobs().len(), 1);
         assert_eq!(reopened.jobs()[0].id, keep);
-        // A second remove finds nothing and writes nothing.
+        // A second remove finds nothing.
         assert!(!q.remove(drop).unwrap());
+    }
+
+    #[test]
+    fn a_progress_save_keeps_a_job_another_process_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.json");
+        let mut first = Queue::open(&path).unwrap();
+        let a = first.add(job()).unwrap();
+        // A second process opens the queue and adds a job of its own.
+        let mut second = Queue::open(&path).unwrap();
+        let b = second.add(job()).unwrap();
+
+        first.set_progress(a, 512);
+        first.save().unwrap();
+
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.jobs().len(), 2);
+        assert_eq!(q.get(a).unwrap().done, 512);
+        assert!(q.get(b).is_some());
+    }
+
+    #[test]
+    fn a_job_another_process_dropped_stays_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.json");
+        let mut first = Queue::open(&path).unwrap();
+        let a = first.add(job()).unwrap();
+        let b = first.add(job()).unwrap();
+        // The second process drops the first job while the first one runs.
+        let mut second = Queue::open(&path).unwrap();
+        assert!(second.remove(a).unwrap());
+
+        first.set_progress(a, 700);
+        first.set_state(b, State::Running, None);
+        first.save().unwrap();
+
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.jobs().len(), 1);
+        assert_eq!(q.jobs()[0].id, b);
+        assert_eq!(q.jobs()[0].state, State::Running);
+        // The first process lets go of the dropped job as well.
+        assert!(first.get(a).is_none());
+    }
+
+    #[test]
+    fn a_second_lock_holder_is_told_who_holds_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.json");
+        let short = std::time::Duration::from_millis(50);
+        let first = lock::Lock::acquire(&path, short).unwrap();
+        match lock::Lock::acquire(&path, short) {
+            Err(lock::Error::Held(by)) => {
+                assert_eq!(by, format!(" (pid {})", std::process::id()));
+            }
+            Err(e) => panic!("expected a held lock, got {e:?}"),
+            Ok(_) => panic!("a second lock should not have been given out"),
+        }
+        // The lock goes away when the holder drops it.
+        drop(first);
+        assert!(lock::Lock::acquire(&path, short).is_ok());
     }
 
     #[test]
