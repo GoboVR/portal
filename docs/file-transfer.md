@@ -12,6 +12,7 @@ transfer stays in a queue and continues from the byte where it stopped.
 | `portal put HOST LOCAL [REMOTE]` | Upload one file. The default remote path is the same name in the login directory. |
 | `portal transfers` | Show the queue. |
 | `portal transfers clear` | Remove the jobs that are done. Failed jobs stay. |
+| `portal transfers drop ID` | Remove one job, for example one that a resume refused. |
 | `portal resume` | Continue every queued job that is not done. |
 
 Every command takes `-i KEY` to try a private key file first. Hosts are found by
@@ -37,9 +38,10 @@ reports it.
   modification time (Unix seconds) of the file it copies from when it is made.
   Before a resume, `portal` compares them with the file on disk or on the server.
   A download also checks that the local file still has exactly `done` bytes.
-  If anything differs, the job is not resumed: the error says what changed and
-  how to start the transfer again. The job stays `failed` in the queue, so the
-  old queue entry still shows up in `portal transfers`.
+  If anything differs, the job is not resumed: the error says what changed, how
+  to start the transfer again, and how to remove the job. The job stays `failed`
+  in the queue, so `portal resume` tries it again at every run until you remove
+  it. `portal transfers drop ID` removes it; `portal transfers` shows the ids.
 
 ## The queue file
 
@@ -52,6 +54,11 @@ break a queued job. The name is kept only for display.
 
 `portal transfers clear` removes the jobs that are done. A failed job stays, so
 `portal resume` can try it again. A running job is never removed.
+
+`portal transfers drop ID` removes one job, whatever its state. Use it for a job
+that a resume refused and that you do not want to start again. The id is the
+short id in the first column of `portal transfers`, or the full id. A drop prints
+what it removed, so you can see you picked the right job.
 
 ## Limits, on purpose
 
@@ -81,6 +88,8 @@ release build of `portal`. Passed:
   points: the job is `failed` with `done > 0`, and `resume` ends with the same
   `sha256sum` as the local file
 - `transfers clear` removes the done jobs and prints the count; a failed job stays
+- `transfers drop SHORT-ID` removes a refused job, and the next `resume` does not
+  try it again; a wrong id prints one message and exits 1
 - failure paths: wrong password, missing remote file, a folder as the `put`
   source, and a remote folder without write permission each print one clear
   message, exit 1, and do not panic
