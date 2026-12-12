@@ -14,7 +14,17 @@ set -euo pipefail
 
 PORTAL=${1:-target/release/portal}
 PORTAL=$(cd "$(dirname "$PORTAL")" && pwd)/$(basename "$PORTAL")
-BASE=${SFTP_CHECK_DIR:-${RUNNER_TEMP:-${TMPDIR:-/tmp}}}
+# The server must never put scratch files in /tmp, so there is no /tmp fallback:
+# CI sets RUNNER_TEMP, and a local run sets SFTP_CHECK_DIR.
+if [ -n "${SFTP_CHECK_DIR:-}" ]; then
+  BASE=$SFTP_CHECK_DIR
+elif [ -n "${RUNNER_TEMP:-}" ]; then
+  BASE=$RUNNER_TEMP
+else
+  echo "set SFTP_CHECK_DIR to a folder on disk (this script does not use /tmp)" >&2
+  exit 2
+fi
+mkdir -p "$BASE"
 
 PORT=2222
 WORK=$(mktemp -d "$BASE/portal-sftp-XXXXXX")
@@ -131,6 +141,21 @@ stop_copy() {
 
 job_id() { # job_id STATE
   "$PORTAL" transfers | awk -v want="$1" '$3 == want { print $1; exit }'
+}
+
+# Drop the connection under a running copy: kill the sshd session process that
+# serves it, and its sftp-server child. The listener sshd stays up, so the next
+# command can connect again.
+drop_connection() {
+  local child grandchild children
+  children=$(pgrep -P "$SSHD_PID" 2>/dev/null || true)
+  [ -n "$children" ] || fail "no sshd session to drop (pgrep found no child of $SSHD_PID)"
+  for child in $children; do
+    for grandchild in $(pgrep -P "$child" 2>/dev/null || true); do
+      kill -9 "$grandchild" 2>/dev/null || true
+    done
+    kill -9 "$child" 2>/dev/null || true
+  done
 }
 
 echo "== start sshd"
@@ -265,5 +290,38 @@ grep -q "removed by another .portal. process" "$WORK/get4.log" ||
   fail "the copy did not say its job was removed: $(cat "$WORK/get4.log")"
 "$PORTAL" transfers | grep -q "no transfers yet" || fail "the job came back after the drop"
 echo "ok   a dropped job stops its copy"
+
+echo "== a connection that drops in the middle"
+rm -f "$WORK/cut.bin"
+"$PORTAL" get t "$BIG" "$WORK/cut.bin" -i "$KEY" >"$WORK/get5.log" 2>&1 &
+pid=$!
+size=$(file_size "$BIG")
+for _ in $(seq 1 3000); do
+  if [ -f "$WORK/cut.bin" ]; then
+    have=$(file_size "$WORK/cut.bin")
+    if [ "$have" -gt 0 ] && [ "$have" -lt "$size" ]; then
+      break
+    fi
+  fi
+  sleep 0.01
+done
+drop_connection
+set +e
+wait "$pid"
+code=$?
+set -e
+[ "$code" -eq 1 ] || fail "a dropped connection should exit 1, got $code: $(cat "$WORK/get5.log")"
+grep -q "transfer failed" "$WORK/get5.log" ||
+  fail "the copy did not report a connection error: $(cat "$WORK/get5.log")"
+run_with_code "$PORTAL" transfers
+grep -q " failed " <<<"$OUT" || fail "the job is not failed after a dropped connection: $OUT"
+grep -q " 0 B /" <<<"$OUT" && fail "the job has 0 bytes after a dropped connection: $OUT"
+echo "ok   a dropped connection leaves a failed job with its bytes"
+
+run_with_code "$PORTAL" resume -i "$KEY"
+[ "$CODE" -eq 0 ] || fail "resume after a dropped connection exited $CODE: $OUT"
+cmp -s "$BIG" "$WORK/cut.bin" || fail "the resumed download after a dropped connection differs"
+"$PORTAL" transfers clear >/dev/null || fail "transfers clear failed"
+echo "ok   resume finishes the copy after a dropped connection"
 
 echo "all SFTP checks passed"
