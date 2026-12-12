@@ -22,6 +22,15 @@ macro_rules! outln {
 }
 pub(crate) use outln;
 
+/// Print one line to stderr. A closed pipe (`portal get … 2>&1 | head`) is not
+/// an error: the reader left on purpose, so the line is dropped.
+macro_rules! errln {
+    ($($arg:tt)*) => {
+        $crate::out::err_line(format_args!($($arg)*))?
+    };
+}
+pub(crate) use errln;
+
 #[derive(Parser)]
 #[command(name = "portal", version, about = "SSH / SFTP / FTP client")]
 struct Cli {
