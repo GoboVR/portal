@@ -1,6 +1,6 @@
 //! `portal ls`, `get`, `put`, `transfers`: SFTP files and the transfer queue.
 
-use crate::outln;
+use crate::{errln, outln};
 use anyhow::{Context, Result, anyhow, bail};
 use portal_config::Store;
 use portal_model::{Host, Record};
@@ -261,20 +261,20 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
         let mut rec = match store.get::<Host>(job.host_id) {
             Ok(rec) => rec,
             Err(e) => {
-                eprintln!("{}: {e}", job.host);
+                errln!("{}: {e}", job.host);
                 failed += 1;
                 continue;
             }
         };
         if let Err(e) = require_sftp(&rec) {
-            eprintln!("{e}");
+            errln!("{e}");
             failed += 1;
             continue;
         }
         let session = match crate::ssh::connect(store, &mut rec, identity.clone()).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("{}: {e}", job.host);
+                errln!("{}: {e}", job.host);
                 failed += 1;
                 continue;
             }
@@ -282,14 +282,14 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
         let sftp = match session.open_sftp().await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("{}: {e}", job.host);
+                errln!("{}: {e}", job.host);
                 failed += 1;
                 continue;
             }
         };
         if let Err(e) = check_can_resume(&sftp, &job).await {
-            eprintln!("{}: {e}", job.host);
-            eprintln!(
+            errln!("{}: {e}", job.host);
+            errln!(
                 "the job stays in the queue; remove it with `portal transfers drop {}`",
                 crate::short(&id)
             );
@@ -376,7 +376,9 @@ async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
             let _ = queue.save();
             if j.done.saturating_sub(printed) >= SAVE_EVERY {
                 printed = j.done;
-                eprint!("\r  {} / {}", human(j.done), human(j.size));
+                // Progress is a nicety: a closed stderr must not stop the copy.
+                let _ =
+                    crate::out::err_text(format_args!("\r  {} / {}", human(j.done), human(j.size)));
             }
         };
         portal_transfer::run_cancellable(sftp, &mut job, &mut save_job, &cancel).await
@@ -385,21 +387,21 @@ async fn run_job(queue: &mut Queue, sftp: &Sftp, id: Uuid) -> Result<i32> {
     match outcome {
         Ok(_) => {
             let _ = queue.save();
-            eprintln!("\rdone: {} bytes for {}", job.done, job.remote);
+            errln!("\rdone: {} bytes for {}", job.done, job.remote);
             Ok(0)
         }
         Err(e) => {
             let _ = queue.save();
             if cancel.load(Ordering::Relaxed) {
-                eprintln!(
+                errln!(
                     "\rstopped at {} of {} bytes",
                     human(job.done),
                     human(job.size)
                 );
             } else {
-                eprintln!("\r{e}");
+                errln!("\r{e}");
             }
-            eprintln!("the job stays in the queue; continue it with `portal resume`");
+            errln!("the job stays in the queue; continue it with `portal resume`");
             Ok(1)
         }
     }

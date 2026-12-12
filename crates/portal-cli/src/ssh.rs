@@ -1,5 +1,6 @@
 //! `portal ssh`: interactive terminal in the user's own terminal window.
 
+use crate::errln;
 use anyhow::{Context, Result};
 use crossterm::terminal;
 use portal_config::Store;
@@ -16,14 +17,17 @@ use tokio::sync::mpsc;
 use zeroize::Zeroizing;
 
 fn ask_trust(key: &ServerKey) -> TrustDecision {
-    eprintln!(
+    // A prompt that cannot be written is a prompt that cannot be answered, so
+    // the write errors are dropped here and the read below decides.
+    let _ = crate::out::err_line(format_args!(
         "The server {}:{} is not known yet.\n  {} key fingerprint: {}\n\
          Check this fingerprint with the server's owner (or on the server: \
          ssh-keygen -lf /etc/ssh/ssh_host_*_key.pub).",
         key.host, key.port, key.key_type, key.fingerprint
-    );
-    eprint!("Trust it? [y = yes and remember / o = once / N = no]: ");
-    let _ = std::io::stderr().flush();
+    ));
+    let _ = crate::out::err_text(format_args!(
+        "Trust it? [y = yes and remember / o = once / N = no]: "
+    ));
     let mut line = String::new();
     if std::io::stdin().lock().read_line(&mut line).is_err() {
         return TrustDecision::Reject;
@@ -43,8 +47,7 @@ fn ask_password(prompt: &str) -> Option<Zeroizing<String>> {
 }
 
 fn ask_yes_no(prompt: &str) -> bool {
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
+    let _ = crate::out::err_text(format_args!("{prompt}"));
     let mut line = String::new();
     if std::io::stdin().lock().read_line(&mut line).is_err() {
         return false;
@@ -118,14 +121,14 @@ fn offer_to_save(
     let mut body = host.clone();
     if let Err(e) = KeyringStore::new().set(secret, &password) {
         // The login already worked; do not fail the session for a save problem.
-        eprintln!("Could not save the password: {e}");
+        errln!("Could not save the password: {e}");
         return Ok(());
     }
     body.auth = Auth::Password {
         secret: Some(secret),
     };
     store.update(rec, body)?;
-    eprintln!("Saved the password for {}.", host.name);
+    errln!("Saved the password for {}.", host.name);
     Ok(())
 }
 
@@ -167,7 +170,7 @@ pub(crate) async fn connect(
         } => match KeyringStore::new().get(*secret) {
             Ok(pw) => pw,
             Err(e) => {
-                eprintln!("Could not read the saved password: {e}");
+                errln!("Could not read the saved password: {e}");
                 None
             }
         },
@@ -206,7 +209,7 @@ pub(crate) async fn connect(
                     .unwrap_or(0),
             })
             .context("saving host key")?;
-        eprintln!("Saved the key for {}:{}.", k.host, k.port);
+        errln!("Saved the key for {}:{}.", k.host, k.port);
     }
     Ok(session)
 }
