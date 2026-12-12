@@ -78,7 +78,7 @@ enum Cmd {
         #[arg(short = 'i', long)]
         identity: Option<std::path::PathBuf>,
     },
-    /// Show the transfer queue, or clear the finished jobs from it
+    /// Show the transfer queue, or remove jobs from it
     Transfers {
         #[command(subcommand)]
         cmd: Option<TransfersCmd>,
@@ -95,6 +95,9 @@ enum Cmd {
 enum TransfersCmd {
     /// Remove the jobs that are done (failed ones stay for `portal resume`)
     Clear,
+    /// Remove one job by id, for example one that a resume refused
+    #[command(alias = "rm")]
+    Drop { id: String },
 }
 
 #[derive(Subcommand)]
@@ -237,6 +240,7 @@ fn main() -> Result<()> {
         Cmd::Transfers { cmd } => {
             let code = match cmd {
                 Some(TransfersCmd::Clear) => files::clear(&store)?,
+                Some(TransfersCmd::Drop { id }) => files::drop_job(&store, &id)?,
                 None => files::list(&store)?,
             };
             std::process::exit(code);

@@ -302,6 +302,17 @@ impl Queue {
         Ok(removed)
     }
 
+    /// Remove one job, and save. `Ok(false)` when the queue has no such job.
+    pub fn remove(&mut self, id: Uuid) -> Result<bool> {
+        let before = self.jobs.len();
+        self.jobs.retain(|j| j.id != id);
+        let removed = before != self.jobs.len();
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
     pub fn set_state(&mut self, id: Uuid, state: State, error: Option<String>) {
         if let Some(job) = self.get_mut(id) {
             job.state = state;
@@ -486,6 +497,25 @@ mod tests {
         // Nothing left to clear, and the file still loads.
         assert_eq!(q.clear_finished().unwrap(), 0);
         assert_eq!(Queue::open(&path).unwrap().jobs().len(), 2);
+    }
+
+    #[test]
+    fn remove_drops_one_job_and_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("transfers.json");
+        let mut q = Queue::open(&path).unwrap();
+        let keep = q.add(job()).unwrap();
+        let drop = q.add(job()).unwrap();
+
+        assert!(q.remove(drop).unwrap());
+        assert!(q.get(drop).is_none());
+        assert!(q.get(keep).is_some());
+        // The file on disk has the same one job.
+        let reopened = Queue::open(&path).unwrap();
+        assert_eq!(reopened.jobs().len(), 1);
+        assert_eq!(reopened.jobs()[0].id, keep);
+        // A second remove finds nothing and writes nothing.
+        assert!(!q.remove(drop).unwrap());
     }
 
     #[test]

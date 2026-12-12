@@ -208,6 +208,43 @@ pub fn clear(store: &Store) -> Result<i32> {
     Ok(0)
 }
 
+/// Remove one job from the queue. This is the way out when a resume is
+/// refused: the job stays `failed` and would be tried at every resume.
+pub fn drop_job(store: &Store, query: &str) -> Result<i32> {
+    let mut queue = queue(store)?;
+    let job = find_job(&queue, query)?;
+    queue.remove(job.id)?;
+    outln!(
+        "dropped {} {} {} ({} of {} moved)",
+        job.direction.as_str(),
+        job.host,
+        job.remote,
+        human(job.done),
+        human(job.size)
+    );
+    Ok(0)
+}
+
+/// Find one job by full id or short id. A short id is the last 8 hex digits.
+fn find_job(queue: &Queue, query: &str) -> Result<Job> {
+    let found: Vec<&Job> = queue
+        .jobs()
+        .iter()
+        .filter(|j| crate::short(&j.id) == query || j.id.to_string() == query)
+        .collect();
+    match found.as_slice() {
+        [] => bail!("no queued job matches `{query}`; `portal transfers` shows the jobs"),
+        [job] => Ok((*job).clone()),
+        more => {
+            let ids: Vec<String> = more.iter().map(|j| crate::short(&j.id)).collect();
+            bail!(
+                "`{query}` matches more than one job ({}) - use the full id",
+                ids.join(", ")
+            )
+        }
+    }
+}
+
 /// Continue every job that is not done, one host connection at a time.
 pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
     let mut queue = queue(store)?;
@@ -252,6 +289,10 @@ pub async fn resume(store: &Store, identity: Option<PathBuf>) -> Result<i32> {
         };
         if let Err(e) = check_can_resume(&sftp, &job).await {
             eprintln!("{}: {e}", job.host);
+            eprintln!(
+                "the job stays in the queue; remove it with `portal transfers drop {}`",
+                crate::short(&id)
+            );
             queue.set_state(id, State::Failed, Some(e.to_string()));
             let _ = queue.save();
             failed += 1;
@@ -396,6 +437,37 @@ mod tests {
         assert_eq!(human(1024), "1.0 KiB");
         assert_eq!(human(1536), "1.5 KiB");
         assert_eq!(human(5 * 1024 * 1024), "5.0 MiB");
+    }
+
+    fn job_for(local: &str, remote: &str) -> Job {
+        Job::new(
+            Uuid::now_v7(),
+            "pi",
+            Direction::Download,
+            local,
+            remote,
+            1024,
+        )
+    }
+
+    #[test]
+    fn a_job_is_found_by_short_or_full_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut queue = Queue::open(dir.path().join("transfers.json")).unwrap();
+        let a = queue.add(job_for("/home/gobo/a.txt", "~/a.txt")).unwrap();
+        let b = queue.add(job_for("/home/gobo/b.txt", "~/b.txt")).unwrap();
+
+        assert_eq!(find_job(&queue, &crate::short(&a)).unwrap().id, a);
+        assert_eq!(find_job(&queue, &a.to_string()).unwrap().id, a);
+        assert_eq!(find_job(&queue, &b.to_string()).unwrap().id, b);
+        let e = find_job(&queue, "nope").unwrap_err().to_string();
+        assert!(e.contains("no queued job matches"), "{e}");
+
+        // Drop the job the way the command does, and it is gone from both.
+        let job = find_job(&queue, &crate::short(&a)).unwrap();
+        assert!(queue.remove(job.id).unwrap());
+        assert!(find_job(&queue, &crate::short(&a)).is_err());
+        assert_eq!(queue.jobs().len(), 1);
     }
 
     #[test]
