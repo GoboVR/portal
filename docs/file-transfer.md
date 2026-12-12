@@ -134,8 +134,8 @@ Unit tests cover path resolving (`~`, relative, absolute, root home), queue save
 and load, job states, pending filter, clear finished, a broken queue file, size
 formatting and local file names.
 
-Still not covered: a connection that drops in the middle of a file (the server
-closing the file is handled).
+A connection that drops in the middle of a file is covered by the CI check below:
+the job stops `failed` with the bytes it has, and `resume` finishes the copy.
 
 ## Tested against a real server (2026-12-12): the queue lock
 
@@ -153,3 +153,9 @@ build of `portal` and a 1 GiB file. Passed:
   with the same `sha256sum` on both sides, and the job is `done`
 - `get` while the lock is held from the start: exit 1 with the same message and
   no job in the queue, so a transfer that cannot record itself does not start
+- the sshd session process is killed in the middle of a 1 GiB download: the copy
+  exits 1, the job is `failed` with more than 0 bytes, and `resume` finishes the
+  copy with the same `sha256sum` on both sides
+
+All of these run on every push in the CI job `sftp`, through
+`scripts/sftp-checks.sh`.
