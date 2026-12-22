@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20Android%20%7C%20Windows-informational)
-![Rust](https://img.shields.io/badge/Rust-Flutter-orange?logo=rust)
+![Rust and Flutter](https://img.shields.io/badge/Rust%20%2B%20Flutter-orange?logo=rust)
 ![AI-assisted](https://img.shields.io/badge/AI--assisted-Claude%20Code-D97757?logo=claude&logoColor=white)
 ![Last commit](https://img.shields.io/github/last-commit/GoboVR/portal)
 
